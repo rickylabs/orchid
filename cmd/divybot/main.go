@@ -2293,6 +2293,7 @@ type Coord struct {
 	beatStarted string
 	stopping    bool
 	trust       checkoutTrustRecovery // accessed only by the serialized dispatcher loop
+	reapScopeUp map[string]bool       // accessed only by the serialized dispatcher loop
 	dry         bool                  // dry-run: log spawn/adopt decisions, take no spawning action
 	gov         struct {
 		mu sync.Mutex
@@ -2306,8 +2307,11 @@ type Coord struct {
 func (c *Coord) adopt(n int, is Issue, status map[int]agentRef) (*Job, bool) {
 	c.st.mu.Lock()
 	_, completed := c.st.CompletedRuns[n]
+	_, blocked := c.st.LaunchBlocks[n]
+	_, ended := c.st.NativeTerminalKeys[n]
+	closedSource := c.st.SourceBindings[n] != nil && c.st.SourceBindings[n].Closed != ""
 	c.st.mu.Unlock()
-	if completed {
+	if completed || blocked || ended || closedSource {
 		return nil, false
 	}
 	tgt, ok := c.targetFor(is)
@@ -2315,7 +2319,7 @@ func (c *Coord) adopt(n int, is Issue, status map[int]agentRef) (*Job, bool) {
 		return nil, false
 	}
 	ref, found := status[n]
-	if !found || ref.Host == "" {
+	if !found || ref.Host == "" || (ref.Agent == "" && ref.Status == "unknown") {
 		return nil, false
 	}
 	// Preserve native OpenCode identity; legacy run aliases retain their mapping.
@@ -2381,6 +2385,7 @@ func (c *Coord) run(ctx context.Context) {
 			log.Printf("owner-native-grant-port LIVE")
 		}
 	}
+	c.reapRestoredDeadSeats(ctx)
 	go c.authSyncLoop(ctx)
 	primed := false
 	if c.cfg.Governor.Enabled {
@@ -2702,6 +2707,7 @@ func (c *Coord) tick(ctx context.Context) {
 	c.completionPass(ctx, status)
 	c.finishSource(ctx, allOpen, pollOK)
 	c.pruneCompletedRuns(allOpen, pollOK, func(n int) string { return c.issueState(ctx, n) })
+	c.reapRestoredDeadSeatsWithStatus(ctx, status, up)
 	c.reapRemoteRuns(ctx, status, up, allOpen)
 
 	// Agent observations select candidates; only complete native workspace
@@ -4359,6 +4365,11 @@ func (c *Coord) teardownConfirmed(ctx context.Context, n int, j *Job, cause stri
 		cancel()
 		if evidence != "" {
 			remoteReleaseEvidence = evidence
+		}
+	}
+	if remoteReleaseEvidence == "" {
+		if restoredEvidence := c.releaseRestoredSeatForTeardown(ctx, host, j); restoredEvidence != "" {
+			remoteReleaseEvidence = restoredEvidence
 		}
 	}
 	c.clearRemoteControl(j)
