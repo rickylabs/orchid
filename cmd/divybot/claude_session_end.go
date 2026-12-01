@@ -53,3 +53,18 @@ func (h Host) claudeSessionEnded(ctx context.Context, j *Job) bool {
 	out, err := h.runBounded(ctx, fmt.Sprintf("exec python3 -c %s %d %s", shq(claudeSessionProcessState), p.PID, shq(p.Start)))
 	return err == nil && strings.TrimSpace(out) == "ended" && read() && ctx.Err() == nil
 }
+
+// claudeProcessEnded reports whether the captured Claude launch process has
+// exited or been replaced according to /proc. Active or unreadable reads stay
+// unknown (false).
+func (h Host) claudeProcessEnded(ctx context.Context, j *Job) bool {
+	if j == nil || j.RemoteControl == nil {
+		return false
+	}
+	p := j.RemoteControl.ClaudeProcess
+	if p == nil || p.PID <= 1 || !claudeProcessStart.MatchString(p.Start) {
+		return false
+	}
+	out, err := h.runBounded(ctx, fmt.Sprintf("exec python3 -c %s %d %s", shq(claudeSessionProcessState), p.PID, shq(p.Start)))
+	return err == nil && strings.TrimSpace(out) == "ended" && ctx.Err() == nil
+}

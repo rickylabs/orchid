@@ -278,6 +278,7 @@ func (c *Coord) runOnce(ctx context.Context) {
 	stopReads := c.startNativeRunReads(ctx)
 	defer stopReads()
 	c.startOwnerNativeGrants(ctx)
+	c.reapRestoredDeadSeats(ctx)
 	c.tick(ctx)
 	c.st.save()
 }
