@@ -19,15 +19,20 @@ import (
 )
 
 type restoredHerdrState struct {
-	Workspaces   []map[string]any            `json:"workspaces"`
-	Agents       []map[string]any            `json:"agents"`
-	Panes        map[string][]map[string]any `json:"panes"`
-	ProcessInfo  map[string]map[string]any   `json:"process_info"`
-	FailPaneList bool                        `json:"fail_pane_list,omitempty"`
-	FailProcInfo bool                        `json:"fail_proc_info,omitempty"`
-	FailClose    bool                        `json:"fail_close,omitempty"`
-	Closed       []string                    `json:"closed,omitempty"`
-	Calls        [][]string                  `json:"calls,omitempty"`
+	Workspaces            []map[string]any            `json:"workspaces"`
+	Agents                []map[string]any            `json:"agents"`
+	Panes                 map[string][]map[string]any `json:"panes"`
+	ProcessInfo           map[string]map[string]any   `json:"process_info"`
+	FailWorkspaceList     bool                        `json:"fail_workspace_list,omitempty"`
+	FailAgentList         bool                        `json:"fail_agent_list,omitempty"`
+	FailPaneList          bool                        `json:"fail_pane_list,omitempty"`
+	FailProcInfo          bool                        `json:"fail_proc_info,omitempty"`
+	FailProcInfoAfter     int                         `json:"fail_proc_info_after,omitempty"`
+	ProcInfoCount         int                         `json:"proc_info_count,omitempty"`
+	FailClose             bool                        `json:"fail_close,omitempty"`
+	CloseDeletesThenFails bool                        `json:"close_deletes_then_fails,omitempty"`
+	Closed                []string                    `json:"closed,omitempty"`
+	Calls                 [][]string                  `json:"calls,omitempty"`
 }
 
 func writeRestoredHerdrFixture(t *testing.T, home string, state restoredHerdrState) string {
@@ -67,11 +72,15 @@ if not cmd or cmd[0] in ("attach", "--remote") or (len(cmd) >= 2 and cmd[1] == "
 
 if cmd[:2] == ["workspace", "list"]:
     save()
+    if st.get("fail_workspace_list"):
+        sys.exit(1)
     print(json.dumps({"result": {"type": "workspace_list", "workspaces": st.get("workspaces", [])}}))
     sys.exit(0)
 
 if cmd[:2] == ["agent", "list"]:
     save()
+    if st.get("fail_agent_list"):
+        sys.exit(1)
     print(json.dumps({"result": {"type": "agent_list", "agents": st.get("agents", [])}}))
     sys.exit(0)
 
@@ -99,8 +108,10 @@ if cmd[:2] == ["pane", "list"]:
     sys.exit(0)
 
 if cmd[:2] == ["pane", "process-info"]:
+    st["proc_info_count"] = st.get("proc_info_count", 0) + 1
     save()
-    if st.get("fail_proc_info"):
+    after = st.get("fail_proc_info_after", 0)
+    if st.get("fail_proc_info") or (after > 0 and st["proc_info_count"] > after):
         sys.exit(1)
     pane = None
     if "--pane" in cmd:
@@ -130,6 +141,8 @@ if cmd[:2] == ["workspace", "close"] and len(cmd) >= 3:
     st["agents"] = [a for a in st.get("agents", []) if a.get("workspace_id") != ws]
     st.setdefault("closed", []).append(ws)
     save()
+    if st.get("close_deletes_then_fails"):
+        sys.exit(1)
     print(json.dumps({"result": {"type": "ok"}}))
     sys.exit(0)
 
@@ -768,8 +781,8 @@ func TestRestoredDeadSeatNeverResumesHeldOrClosedRuns(t *testing.T) {
 			t.Fatal("held restored dead seat retained job and capacity")
 		}
 		reloaded := loadState(c.st.path)
-		if _, blocked := reloaded.LaunchBlocks[j.Issue]; !blocked || reloaded.reserveLaunch(j.Issue) {
-			t.Fatalf("held run lost launch fence: %+v", reloaded.LaunchBlocks[j.Issue])
+		if got := reloaded.LaunchBlocks[j.Issue]; got != (launchBlock{Reason: "goal-prompt-unconfirmed", Notified: true}) || reloaded.reserveLaunch(j.Issue) {
+			t.Fatalf("held run lost or altered launch fence: %+v", got)
 		}
 		if _, ok := reloaded.NativeTerminals[j.DispatchKey]; !ok {
 			t.Fatal("held run lost terminal fact")
@@ -983,5 +996,446 @@ func TestRestoredDeadSeatProductionWiring(t *testing.T) {
 			t.Fatalf("restored_seat_reaper.go must never invoke herdr attach (%q)", val)
 		}
 		return true
+	})
+}
+
+func setupRestoredClaudeRCFixture(t *testing.T) (*Coord, *Job, Host) {
+	t.Helper()
+	c, j, h, _ := setupRestoredCodexFixture(t, "unloaded", nil)
+	j.Agent = "claude"
+	j.Label = "claude-7"
+	cmd := exec.Command("true")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pid := cmd.Process.Pid
+	_ = cmd.Wait()
+	j.RemoteControl.ClaudeProcess = &claudeProcess{PID: pid, Start: "1"}
+	receiptPath := filepath.Join(c.cfg.Matrix.ReceiptRoot, j.DispatchKey, "record", "dispatch.json")
+	var disp dispatchBinding
+	if err := readPrivateActionJSON(receiptPath, &disp); err != nil {
+		t.Fatal(err)
+	}
+	disp.Source = "claude"
+	if err := os.WriteFile(receiptPath, goalJSON(disp), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.st.save(); err != nil {
+		t.Fatal(err)
+	}
+	return c, j, h
+}
+
+func TestRestoredDeadSeatCloseTookEffectButReportedError(t *testing.T) {
+	t.Run("claude-rc-recovers-and-fails-closed-on-inventory-error", func(t *testing.T) {
+		c, j, h := setupRestoredClaudeRCFixture(t)
+		st := restoredEmptyHerdrFixture(j)
+		st.CloseDeletesThenFails = true
+		stateFile := writeRestoredHerdrFixture(t, h.Home, st)
+
+		// Pass 1: workspace close deletes the workspace in Herdr, then reports failure
+		// (simulating timeout mid-close or saved-machine empty output on error).
+		c.reapRestoredDeadSeats(context.Background())
+
+		if c.st.Jobs[j.Issue] != j {
+			t.Fatal("pass 1 dropped job even though close reported an error")
+		}
+		reloaded := loadState(c.st.path)
+		if reloaded.LaunchBlocks[j.Issue].Reason != "agent_disappeared" {
+			t.Fatalf("pass 1 did not persist agent_disappeared launch block: %+v", reloaded.LaunchBlocks[j.Issue])
+		}
+		term, ok := reloaded.NativeTerminals[j.DispatchKey]
+		if !ok || term.Reason != "ended_unobserved" {
+			t.Fatalf("pass 1 did not persist ended_unobserved terminal fact: ok=%v term=%+v", ok, term)
+		}
+		firstAt := term.Record.CompletedAt
+		hst := readRestoredHerdrState(t, stateFile)
+		if len(hst.Closed) != 1 || hst.Closed[0] != j.Workspace || len(hst.Workspaces) != 0 {
+			t.Fatalf("fixture precondition failed: workspace was not actually deleted in Herdr: closed=%v ws=%v", hst.Closed, hst.Workspaces)
+		}
+
+		// Negative control 1: workspace inventory failure must fail closed and retain job.
+		hst.FailWorkspaceList = true
+		hst.FailAgentList = false
+		writeRestoredHerdrFixture(t, h.Home, hst)
+		c.reapRestoredDeadSeats(context.Background())
+		if c.st.Jobs[j.Issue] != j || c.activeByAccount()["claude"] != 1 {
+			t.Fatal("released job when workspace inventory failed")
+		}
+
+		// Negative control 2: agent inventory failure must fail closed and retain job.
+		hst.FailWorkspaceList = false
+		hst.FailAgentList = true
+		writeRestoredHerdrFixture(t, h.Home, hst)
+		c.reapRestoredDeadSeats(context.Background())
+		if c.st.Jobs[j.Issue] != j || c.activeByAccount()["claude"] != 1 {
+			t.Fatal("released job when agent inventory failed")
+		}
+
+		// Negative control 3: a replacement workspace with the same label must fail closed.
+		hst.FailAgentList = false
+		hst.Workspaces = []map[string]any{{
+			"workspace_id": "ws-replacement", "label": j.Label, "agent_status": "working", "pane_count": 1,
+		}}
+		writeRestoredHerdrFixture(t, h.Home, hst)
+		c.reapRestoredDeadSeats(context.Background())
+		if c.st.Jobs[j.Issue] != j || c.activeByAccount()["claude"] != 1 {
+			t.Fatal("released job when another workspace still holds the same label")
+		}
+
+		// Recovery pass: successful workspace+agent inventory proves workspace ID and label absent.
+		hst.Workspaces = []map[string]any{}
+		hst.Agents = []map[string]any{}
+		writeRestoredHerdrFixture(t, h.Home, hst)
+		key := h.forJob(j).observerKey()
+		c.reapRestoredDeadSeatsWithStatus(context.Background(), map[int]agentRef{}, map[string]bool{key: true})
+
+		if c.st.Jobs[j.Issue] != nil || c.activeByAccount()["claude"] != 0 {
+			t.Fatalf("already-ended agent_disappeared Claude RC seat remained stuck after workspace disappeared: job=%v active=%d", c.st.Jobs[j.Issue], c.activeByAccount()["claude"])
+		}
+		reloaded = loadState(c.st.path)
+		if reloaded.Jobs[j.Issue] != nil {
+			t.Fatal("reloaded state still retains recovered job")
+		}
+		if reloaded.LaunchBlocks[j.Issue].Reason != "agent_disappeared" {
+			t.Fatalf("launch block altered during recovery: %+v", reloaded.LaunchBlocks[j.Issue])
+		}
+		if reloaded.NativeTerminals[j.DispatchKey].Record.CompletedAt != firstAt {
+			t.Fatal("recovery pass rewrote immutable terminal timestamp")
+		}
+		assertNoHerdrAttach(t, readRestoredHerdrState(t, stateFile))
+	})
+
+	t.Run("claude-rc-preexisting-block-and-completed-run-observed", func(t *testing.T) {
+		c, j, h := setupRestoredClaudeRCFixture(t)
+		wantBlock := launchBlock{Reason: "goal-prompt-unconfirmed", Notified: true}
+		c.st.LaunchBlocks = map[int]launchBlock{j.Issue: wantBlock}
+		c.st.CompletedRuns = map[int]completedRun{
+			j.Issue: {DispatchKey: j.DispatchKey, NativeSessionID: j.NativeSessionID, Phase: "close-failed"},
+		}
+		if err := c.st.save(); err != nil {
+			t.Fatal(err)
+		}
+		st := restoredEmptyHerdrFixture(j)
+		st.CloseDeletesThenFails = true
+		stateFile := writeRestoredHerdrFixture(t, h.Home, st)
+
+		c.reapRestoredDeadSeats(context.Background())
+		if c.st.Jobs[j.Issue] != j {
+			t.Fatal("pass 1 dropped job despite close error")
+		}
+
+		// Pass 2: workspace ID and label absent -> recovers, advances CompletedRuns to observed,
+		// and preserves pre-existing launch block verbatim.
+		c.reapRestoredDeadSeats(context.Background())
+		if c.st.Jobs[j.Issue] != nil || c.activeByAccount()["claude"] != 0 {
+			t.Fatalf("pre-existing blocked Claude RC seat stuck after workspace disappeared: job=%v active=%d", c.st.Jobs[j.Issue], c.activeByAccount()["claude"])
+		}
+		reloaded := loadState(c.st.path)
+		if got := reloaded.LaunchBlocks[j.Issue]; got != wantBlock {
+			t.Fatalf("pre-existing launch block altered: got %+v, want %+v", got, wantBlock)
+		}
+		if got := reloaded.CompletedRuns[j.Issue].Phase; got != "observed" {
+			t.Fatalf("completed run fence phase = %q, want observed", got)
+		}
+		assertNoHerdrAttach(t, readRestoredHerdrState(t, stateFile))
+	})
+
+	t.Run("close-refuses-absent-when-same-label-exists", func(t *testing.T) {
+		c, j, h := setupRestoredClaudeRCFixture(t)
+		st := restoredHerdrState{
+			Workspaces: []map[string]any{{
+				"workspace_id": "ws-other", "label": j.Label, "agent_status": "working", "pane_count": 1,
+			}},
+			Agents: []map[string]any{},
+		}
+		writeRestoredHerdrFixture(t, h.Home, st)
+		if err := c.closeRestoredWorkspace(context.Background(), h.forJob(j), j.Workspace, j.Label, j.Pane, j.Issue); err == nil {
+			t.Fatal("closeRestoredWorkspace treated missing workspace ID as absent even though same label exists")
+		}
+	})
+
+	t.Run("close-command-gets-fresh-bounded-context", func(t *testing.T) {
+		reaperFile, err := parser.ParseFile(token.NewFileSet(), "restored_seat_reaper.go", nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		closeUsesFreshCtx := false
+		reapPassesOuterCtx := false
+		for _, decl := range reaperFile.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok {
+				continue
+			}
+			if fn.Name.Name == "closeRestoredWorkspace" {
+				timeouts := 0
+				ast.Inspect(fn.Body, func(node ast.Node) bool {
+					if call, ok := node.(*ast.CallExpr); ok {
+						if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "WithTimeout" {
+							timeouts++
+						}
+					}
+					return true
+				})
+				closeUsesFreshCtx = timeouts >= 2
+			}
+			if fn.Name.Name == "reapOneRestoredDeadSeat" {
+				ast.Inspect(fn.Body, func(node ast.Node) bool {
+					if call, ok := node.(*ast.CallExpr); ok {
+						if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "closeRestoredWorkspace" && len(call.Args) > 0 {
+							if id, ok := call.Args[0].(*ast.Ident); ok && id.Name == "ctx" {
+								reapPassesOuterCtx = true
+							}
+						}
+					}
+					return true
+				})
+			}
+		}
+		if !closeUsesFreshCtx || !reapPassesOuterCtx {
+			t.Fatalf("closeRestoredWorkspace does not isolate herdr workspace close on a fresh bounded context: closeUsesFreshCtx=%v reapPassesOuterCtx=%v", closeUsesFreshCtx, reapPassesOuterCtx)
+		}
+	})
+}
+
+func TestRestoredDeadSeatPaneProcessEmpty(t *testing.T) {
+	intPtr := func(v int) *int { return &v }
+
+	cases := []struct {
+		name string
+		info *herdrPaneProcessInfo
+		want bool
+	}{
+		{name: "nil-info", info: nil, want: false},
+		{name: "null-shell-and-fg-empty-list", info: &herdrPaneProcessInfo{PaneID: "p1"}, want: false},
+		{name: "null-fg-group-empty-list", info: &herdrPaneProcessInfo{PaneID: "p1", ShellPID: intPtr(4242)}, want: false},
+		{name: "null-shell-pid", info: &herdrPaneProcessInfo{PaneID: "p1", ForegroundProcessGroup: intPtr(4242)}, want: false},
+		{name: "shell-pid-1", info: &herdrPaneProcessInfo{PaneID: "p1", ShellPID: intPtr(1), ForegroundProcessGroup: intPtr(1)}, want: false},
+		{name: "shell-pid-0", info: &herdrPaneProcessInfo{PaneID: "p1", ShellPID: intPtr(0), ForegroundProcessGroup: intPtr(0)}, want: false},
+		{name: "fg-differs-from-shell", info: &herdrPaneProcessInfo{PaneID: "p1", ShellPID: intPtr(4242), ForegroundProcessGroup: intPtr(9001)}, want: false},
+		{
+			name: "bash-script-argv",
+			info: &herdrPaneProcessInfo{
+				PaneID: "p1", ShellPID: intPtr(4242), ForegroundProcessGroup: intPtr(4242),
+				ForegroundProcesses: []herdrPaneProcess{{PID: 4242, Name: "bash", Argv: []string{"bash", "script.sh"}}},
+			},
+			want: false,
+		},
+		{
+			name: "bash-script-cmdline",
+			info: &herdrPaneProcessInfo{
+				PaneID: "p1", ShellPID: intPtr(4242), ForegroundProcessGroup: intPtr(4242),
+				ForegroundProcesses: []herdrPaneProcess{{PID: 4242, Name: "bash", Cmdline: "/bin/bash /tmp/run.sh"}},
+			},
+			want: false,
+		},
+		{
+			name: "bash-login-plus-script",
+			info: &herdrPaneProcessInfo{
+				PaneID: "p1", ShellPID: intPtr(4242), ForegroundProcessGroup: intPtr(4242),
+				ForegroundProcesses: []herdrPaneProcess{{PID: 4242, Name: "bash", Argv: []string{"bash", "-l", "script.sh"}}},
+			},
+			want: false,
+		},
+		{
+			name: "bash-e-script",
+			info: &herdrPaneProcessInfo{
+				PaneID: "p1", ShellPID: intPtr(4242), ForegroundProcessGroup: intPtr(4242),
+				ForegroundProcesses: []herdrPaneProcess{{PID: 4242, Name: "bash", Argv: []string{"bash", "-e", "script.sh"}}},
+			},
+			want: false,
+		},
+		{
+			name: "bash-double-dash-script",
+			info: &herdrPaneProcessInfo{
+				PaneID: "p1", ShellPID: intPtr(4242), ForegroundProcessGroup: intPtr(4242),
+				ForegroundProcesses: []herdrPaneProcess{{PID: 4242, Name: "bash", Argv: []string{"bash", "--", "script.sh"}}},
+			},
+			want: false,
+		},
+		{
+			name: "bash-c-command",
+			info: &herdrPaneProcessInfo{
+				PaneID: "p1", ShellPID: intPtr(4242), ForegroundProcessGroup: intPtr(4242),
+				ForegroundProcesses: []herdrPaneProcess{{PID: 4242, Name: "bash", Argv: []string{"bash", "-c", "codex"}}},
+			},
+			want: false,
+		},
+		{
+			name: "non-shell-process",
+			info: &herdrPaneProcessInfo{
+				PaneID: "p1", ShellPID: intPtr(4242), ForegroundProcessGroup: intPtr(4242),
+				ForegroundProcesses: []herdrPaneProcess{{PID: 4242, Name: "codex"}},
+			},
+			want: false,
+		},
+		{
+			name: "idle-shell-empty-list",
+			info: &herdrPaneProcessInfo{PaneID: "p1", ShellPID: intPtr(4242), ForegroundProcessGroup: intPtr(4242)},
+			want: true,
+		},
+		{
+			name: "idle-shell-name-only",
+			info: &herdrPaneProcessInfo{
+				PaneID: "p1", ShellPID: intPtr(4242), ForegroundProcessGroup: intPtr(4242),
+				ForegroundProcesses: []herdrPaneProcess{{PID: 4242, Name: "bash"}},
+			},
+			want: true,
+		},
+		{
+			name: "idle-login-shell-argv",
+			info: &herdrPaneProcessInfo{
+				PaneID: "p1", ShellPID: intPtr(4242), ForegroundProcessGroup: intPtr(4242),
+				ForegroundProcesses: []herdrPaneProcess{{PID: 4242, Name: "bash", Argv: []string{"-bash"}}},
+			},
+			want: true,
+		},
+		{
+			name: "idle-zsh-login-interactive-flags",
+			info: &herdrPaneProcessInfo{
+				PaneID: "p1", ShellPID: intPtr(4242), ForegroundProcessGroup: intPtr(4242),
+				ForegroundProcesses: []herdrPaneProcess{{PID: 4242, Name: "zsh", Argv: []string{"/bin/zsh", "-l", "-i"}, Cmdline: "/bin/zsh -l -i"}},
+			},
+			want: true,
+		},
+		{
+			name: "idle-bash-long-flags-cmdline",
+			info: &herdrPaneProcessInfo{
+				PaneID: "p1", ShellPID: intPtr(4242), ForegroundProcessGroup: intPtr(4242),
+				ForegroundProcesses: []herdrPaneProcess{{PID: 4242, Name: "bash", Cmdline: "/bin/bash --login --norc"}},
+			},
+			want: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := paneProcessEmpty(tc.info); got != tc.want {
+				t.Fatalf("paneProcessEmpty(%s) = %v, want %v", tc.name, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRestoredDeadSeatReconnectSweepRetriesAfterScanFailure(t *testing.T) {
+	c := nativeRunFixture(t)
+	j := c.st.Jobs[701]
+	j.HerdrScope = &herdrScope{Session: "default"}
+	j.Workdir = "/fixture/issue-701"
+	c.st.mu.Lock()
+	if err := c.recordNativeEndLocked(701, j, "retired"); err != nil {
+		t.Fatal(err)
+	}
+	delete(c.st.Jobs, 701)
+	if err := c.st.saveLocked(); err != nil {
+		t.Fatal(err)
+	}
+	c.st.mu.Unlock()
+
+	home := t.TempDir()
+	h := Host{Name: j.Host, Home: home, SSH: "localhost", Capacity: 4}
+	c.hosts[j.Host] = h
+	c.cfg.Hosts = []Host{h}
+	dispatch, ok := h.forHerdrRole("dispatch")
+	if !ok {
+		t.Fatal("missing dispatch scope")
+	}
+	key := dispatch.observerKey()
+
+	herdrSt := restoredHerdrState{
+		FailWorkspaceList: true,
+		Workspaces: []map[string]any{{
+			"workspace_id": "ws-closed-701", "label": "codex-701", "agent_status": "unknown",
+			"pane_count": 1, "tab_count": 1, "active_tab_id": "t1", "focused": false, "number": 1,
+		}},
+		Agents: []map[string]any{},
+		Panes: map[string][]map[string]any{
+			"ws-closed-701": {{
+				"pane_id": "ws-closed-701:p1", "terminal_id": "restored-closed", "workspace_id": "ws-closed-701",
+				"tab_id": "t1", "focused": false, "agent": nil, "agent_status": "unknown",
+				"cwd": "/fixture/issue-701", "revision": 1,
+			}},
+		},
+		ProcessInfo: map[string]map[string]any{
+			"ws-closed-701:p1": {"pane_id": "ws-closed-701:p1", "shell_pid": 4001, "foreground_process_group_id": 4001, "foreground_processes": []map[string]any{}},
+		},
+	}
+	stateFile := writeRestoredHerdrFixture(t, home, herdrSt)
+
+	// Tick 1: host reconnects (up=true), but workspace inventory fails transiently.
+	c.reapRestoredDeadSeatsWithStatus(context.Background(), map[int]agentRef{}, map[string]bool{key: true})
+	if hst := readRestoredHerdrState(t, stateFile); len(hst.Closed) != 0 {
+		t.Fatalf("workspace closed despite failed inventory: %v", hst.Closed)
+	}
+
+	// Tick 2: host stays up (NO down/up cycle) and Herdr inventory now succeeds.
+	herdrSt.FailWorkspaceList = false
+	writeRestoredHerdrFixture(t, home, herdrSt)
+	c.reapRestoredDeadSeatsWithStatus(context.Background(), map[int]agentRef{}, map[string]bool{key: true})
+
+	hst := readRestoredHerdrState(t, stateFile)
+	assertNoHerdrAttach(t, hst)
+	if len(hst.Closed) != 1 || hst.Closed[0] != "ws-closed-701" {
+		t.Fatalf("reconnect sweep did not retry after transient scan failure: closed=%v workspaces=%v", hst.Closed, hst.Workspaces)
+	}
+}
+
+func TestRestoredDeadSeatPreservesExistingLaunchBlock(t *testing.T) {
+	for _, block := range []launchBlock{
+		{Reason: "assignment_ended", Notified: true},
+		{Reason: "goal-prompt-unconfirmed", Notified: true},
+	} {
+		t.Run("preserve-"+block.Reason, func(t *testing.T) {
+			c, j, _, stateFile := setupRestoredCodexFixture(t, "unloaded", nil)
+			c.st.LaunchBlocks = map[int]launchBlock{j.Issue: block}
+			if err := c.st.save(); err != nil {
+				t.Fatal(err)
+			}
+
+			c.reapRestoredDeadSeats(context.Background())
+
+			if c.st.Jobs[j.Issue] != nil {
+				t.Fatal("reap did not release restored dead seat")
+			}
+			reloaded := loadState(c.st.path)
+			if got := reloaded.LaunchBlocks[j.Issue]; got != block {
+				t.Fatalf("existing launch block overwritten: got %+v, want %+v", got, block)
+			}
+			hst := readRestoredHerdrState(t, stateFile)
+			if len(hst.Closed) != 1 || hst.Closed[0] != j.Workspace {
+				t.Fatalf("workspace not closed: %v", hst.Closed)
+			}
+		})
+	}
+
+	t.Run("rollback-preserves-preexisting-block", func(t *testing.T) {
+		for _, block := range []launchBlock{
+			{Reason: "agent_disappeared", Notified: false},
+			{Reason: "goal-prompt-unconfirmed", Notified: true},
+		} {
+			t.Run(block.Reason, func(t *testing.T) {
+				c, j, h := setupRestoredClaudeRCFixture(t)
+				c.st.LaunchBlocks = map[int]launchBlock{j.Issue: block}
+				if err := c.st.save(); err != nil {
+					t.Fatal(err)
+				}
+				// First pane process-info succeeds (pre-reserve); second fails (post-reserve restoredSeatEmpty),
+				// triggering rollbackBlockLocked.
+				st := restoredEmptyHerdrFixture(j)
+				st.FailProcInfoAfter = 1
+				writeRestoredHerdrFixture(t, h.Home, st)
+
+				c.reapRestoredDeadSeats(context.Background())
+
+				if c.st.Jobs[j.Issue] != j {
+					t.Fatal("job dropped despite post-reserve failure")
+				}
+				reloaded := loadState(c.st.path)
+				got, ok := reloaded.LaunchBlocks[j.Issue]
+				if !ok || got != block {
+					t.Fatalf("rollback deleted or altered pre-existing launch block: ok=%v got=%+v want=%+v", ok, got, block)
+				}
+			})
+		}
 	})
 }

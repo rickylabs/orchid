@@ -17,6 +17,7 @@ import (
 const (
 	restoredSeatGraceWindow = 3 * time.Minute
 	restoredReapPerTick     = 32
+	restoredCloseBudget     = 12 * time.Second
 )
 
 type herdrWorkspaceRow struct {
@@ -137,38 +138,70 @@ func (h Host) herdrPaneProcessInfo(ctx context.Context, paneID string) (*herdrPa
 	return row.ProcessInfo, ctx.Err() == nil
 }
 
-func isIdleShellProcess(p herdrPaneProcess) bool {
-	base := strings.ToLower(filepath.Base(strings.TrimPrefix(strings.TrimSpace(p.Name), "-")))
+func isShellBaseName(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	base := strings.TrimPrefix(strings.ToLower(filepath.Base(strings.TrimPrefix(trimmed, "-"))), "-")
 	switch base {
 	case "sh", "bash", "zsh", "fish", "dash", "ash", "ksh", "mksh", "tcsh", "csh", "nu", "elvish", "pwsh":
-	default:
+		return true
+	}
+	return false
+}
+
+func isIdleShellFlag(arg string) bool {
+	switch arg {
+	case "-l", "-i", "-li", "-il", "--login", "--interactive", "--noprofile", "--norc", "--no-rcs":
+		return true
+	}
+	return false
+}
+
+func isIdleShellProcess(p herdrPaneProcess) bool {
+	if !isShellBaseName(p.Name) {
 		return false
 	}
-	for _, arg := range p.Argv {
-		switch arg {
-		case "-c", "-lc", "-ic", "-cl", "-ci":
+	if p.Argv0 != "" && !isShellBaseName(p.Argv0) {
+		return false
+	}
+	if len(p.Argv) > 0 {
+		if !isShellBaseName(p.Argv[0]) {
 			return false
 		}
+		for _, arg := range p.Argv[1:] {
+			if !isIdleShellFlag(arg) {
+				return false
+			}
+		}
 	}
-	if strings.Contains(p.Cmdline, " -c ") || strings.Contains(p.Cmdline, " -lc ") || strings.Contains(p.Cmdline, " -ic ") {
-		return false
+	if cmdline := strings.TrimSpace(p.Cmdline); cmdline != "" {
+		fields := strings.Fields(cmdline)
+		if len(fields) == 0 || !isShellBaseName(fields[0]) {
+			return false
+		}
+		for _, arg := range fields[1:] {
+			if !isIdleShellFlag(arg) {
+				return false
+			}
+		}
 	}
 	return true
 }
 
-// paneProcessEmpty proves from Herdr's structured process-info that no agent or
-// other non-shell foreground process is running in the pane.
+// paneProcessEmpty proves from Herdr's structured process-info that the pane's
+// foreground process group is its own idle shell (ShellPID > 1 and
+// ForegroundProcessGroup == ShellPID) with no non-shell or script process.
 func paneProcessEmpty(info *herdrPaneProcessInfo) bool {
-	if info == nil {
+	if info == nil || info.ShellPID == nil || info.ForegroundProcessGroup == nil {
 		return false
 	}
-	if info.ForegroundProcessGroup != nil && *info.ForegroundProcessGroup > 0 {
-		if info.ShellPID == nil || *info.ShellPID <= 0 || *info.ForegroundProcessGroup != *info.ShellPID {
-			return false
-		}
+	if *info.ShellPID <= 1 || *info.ForegroundProcessGroup <= 1 || *info.ForegroundProcessGroup != *info.ShellPID {
+		return false
 	}
 	for _, proc := range info.ForegroundProcesses {
-		if info.ShellPID == nil || *info.ShellPID <= 0 || proc.PID != *info.ShellPID || !isIdleShellProcess(proc) {
+		if proc.PID != *info.ShellPID || !isIdleShellProcess(proc) {
 			return false
 		}
 	}
@@ -207,6 +240,25 @@ func workspaceMatchesRestoredEmpty(workspaces []herdrWorkspaceRow, agents []herd
 		}
 	}
 	return *matched, true
+}
+
+// workspaceAndLabelAbsent proves from successful workspace and agent inventories
+// that neither the captured workspace ID, its launch label, nor its pane exists.
+func workspaceAndLabelAbsent(workspaces []herdrWorkspaceRow, agents []herdrAgentRow, workspaceID, label, paneID string) bool {
+	if workspaceID == "" || label == "" {
+		return false
+	}
+	for _, ws := range workspaces {
+		if ws.ID == "" || ws.ID == workspaceID || ws.Label == label {
+			return false
+		}
+	}
+	for _, a := range agents {
+		if a.WorkspaceID == workspaceID || a.Name == label || (paneID != "" && a.PaneID == paneID) {
+			return false
+		}
+	}
+	return true
 }
 
 // restoredWorkspacePanesEmpty proves that every pane in the workspace reports
@@ -277,12 +329,15 @@ func herdrErrorCode(out string) string {
 }
 
 // closeRestoredWorkspace re-verifies the workspace is still restored-empty (or
-// already absent) and closes it via Herdr's non-attaching socket API.
+// already absent along with its label) and closes it via Herdr's non-attaching
+// socket API using a fresh bounded context for the close command.
 func (c *Coord) closeRestoredWorkspace(ctx context.Context, h Host, workspaceID, label, paneID string, expectedIssue int) error {
 	if workspaceID == "" || label == "" {
 		return errors.New("restored-workspace-identity-missing")
 	}
-	workspaces, ok := h.herdrWorkspaceList(ctx)
+	verifyCtx, verifyCancel := context.WithTimeout(ctx, runCapacityReadBudget)
+	defer verifyCancel()
+	workspaces, ok := h.herdrWorkspaceList(verifyCtx)
 	if !ok {
 		return errors.New("restored-workspace-inventory-unavailable")
 	}
@@ -292,19 +347,29 @@ func (c *Coord) closeRestoredWorkspace(ctx context.Context, h Host, workspaceID,
 			present = true
 			break
 		}
+		if ws.Label == label {
+			return errors.New("restored-workspace-label-replaced")
+		}
 	}
-	if !present {
-		return nil
-	}
-	agents, ok := h.herdrAgentRows(ctx)
+	agents, ok := h.herdrAgentRows(verifyCtx)
 	if !ok {
 		return errors.New("restored-agent-inventory-unavailable")
 	}
+	if !present {
+		if !workspaceAndLabelAbsent(workspaces, agents, workspaceID, label, paneID) {
+			return errors.New("restored-workspace-absence-unconfirmed")
+		}
+		return nil
+	}
 	ws, ok := workspaceMatchesRestoredEmpty(workspaces, agents, workspaceID, label, paneID)
-	if !ok || !h.restoredWorkspacePanesEmpty(ctx, ws, expectedIssue) {
+	if !ok || !h.restoredWorkspacePanesEmpty(verifyCtx, ws, expectedIssue) {
 		return errors.New("restored-workspace-not-empty")
 	}
-	out, err := h.herdr(ctx, "workspace", "close", workspaceID)
+	verifyCancel()
+
+	closeCtx, closeCancel := context.WithTimeout(ctx, restoredCloseBudget)
+	defer closeCancel()
+	out, err := h.herdr(closeCtx, "workspace", "close", workspaceID)
 	if err != nil {
 		if herdrErrorCode(out) == "workspace_not_found" {
 			return nil
@@ -380,7 +445,8 @@ func (c *Coord) releaseRestoredSeatForTeardown(ctx context.Context, h Host, j *J
 			return ""
 		}
 	}
-	if err := c.closeRestoredWorkspace(check, h, j.Workspace, j.Label, j.Pane, j.Issue); err != nil {
+	cancel()
+	if err := c.closeRestoredWorkspace(ctx, h, j.Workspace, j.Label, j.Pane, j.Issue); err != nil {
 		return ""
 	}
 	return proof
@@ -461,9 +527,11 @@ func (c *Coord) reapRestoredSeats(ctx context.Context, status map[int]agentRef, 
 				continue
 			}
 			isUp := up != nil && up[key]
-			wasUp := c.reapScopeUp[key]
-			c.reapScopeUp[key] = isUp
-			if isUp && (!wasUp || len(byScope[key]) > 0) {
+			if !isUp {
+				c.reapScopeUp[key] = false
+				continue
+			}
+			if !c.reapScopeUp[key] || len(byScope[key]) > 0 {
 				sweepScopes[key] = dispatch
 				scopeHosts[key] = dispatch
 			}
@@ -506,9 +574,6 @@ func (c *Coord) reapRestoredSeats(ctx context.Context, status map[int]agentRef, 
 		if !wsOK || !agentOK {
 			continue
 		}
-		if startup {
-			c.reapScopeUp[key] = true
-		}
 
 		cands := byScope[key]
 		sort.Slice(cands, func(i, j int) bool { return cands[i].issue < cands[j].issue })
@@ -525,6 +590,12 @@ func (c *Coord) reapRestoredSeats(ctx context.Context, status map[int]agentRef, 
 			if j == nil {
 				continue
 			}
+			if workspaceAndLabelAbsent(workspaces, agents, j.Workspace, j.Label, j.Pane) {
+				if c.finishEndedAbsentRestoredSeat(ctx, cand.issue, j, cand.host) {
+					reaped++
+				}
+				continue
+			}
 			ws, ok := workspaceMatchesRestoredEmpty(workspaces, agents, j.Workspace, j.Label, j.Pane)
 			if !ok {
 				continue
@@ -535,9 +606,115 @@ func (c *Coord) reapRestoredSeats(ctx context.Context, status map[int]agentRef, 
 		}
 
 		if dispatchHost, sweep := sweepScopes[key]; sweep {
-			c.closeUntrackedClosedRestoredWorkspaces(ctx, dispatchHost, workspaces, agents, startup)
+			if c.closeUntrackedClosedRestoredWorkspaces(ctx, dispatchHost, workspaces, agents, startup) {
+				c.reapScopeUp[key] = true
+			}
+		} else if startup {
+			c.reapScopeUp[key] = true
 		}
 	}
+}
+
+// finishEndedAbsentRestoredSeat completes capacity release when a prior reap
+// already proved native inactivity/unload and durably persisted the terminal
+// end, workspace close took effect in Herdr while reporting an error, and a
+// fresh successful inventory now proves both workspace ID and label absent.
+func (c *Coord) finishEndedAbsentRestoredSeat(ctx context.Context, n int, j *Job, h Host) bool {
+	c.st.mu.Lock()
+	if c.st.Jobs[n] != j || j == nil || j.RunMode || j.RemoteCleanup != "" || j.RemoteStopOperation != "" || c.hasActiveLaunchAttempt(j.DispatchKey, n) {
+		c.st.mu.Unlock()
+		return false
+	}
+	if !c.st.nativeEndedLocked(j) {
+		c.st.mu.Unlock()
+		return false
+	}
+	block, hasBlock := c.st.LaunchBlocks[n]
+	term := c.st.NativeTerminals[j.DispatchKey]
+	copyJob := *j
+	c.st.mu.Unlock()
+
+	if !hasBlock {
+		return false
+	}
+	if block.Reason == "agent_disappeared" {
+		return c.finishRestoredSeatRelease(n, j, "herdr-workspace-and-label-absent,previously-fenced", true)
+	}
+	// A pre-existing launch block (e.g., goal-prompt-unconfirmed preserved by
+	// reserve) also needs recovery if close took effect while reporting error,
+	// but we re-verify vendor-native inactivity/unload so non-reaper terminal
+	// paths (such as reconcile-completions) never bypass native proof.
+	if block.Reason == "registration_incomplete" || block.Reason == "cockpit_stop" || term.Reason != "ended_unobserved" {
+		return false
+	}
+	evidence := "herdr-workspace-and-label-absent,previously-fenced"
+	if copyJob.RemoteControl != nil {
+		check, cancel := context.WithTimeout(ctx, runCapacityReadBudget)
+		defer cancel()
+		before, id, err := loadNativeBindingReceipt(c.cfg.Matrix.ReceiptRoot, copyJob.DispatchKey, &copyJob, c.cfg.Inbox, nil, copyJob.Agent)
+		if err != nil || id != copyJob.RemoteControl.NativeSessionID {
+			return false
+		}
+		switch copyJob.Agent {
+		case "codex":
+			if err := h.withCanonicalConnection(check, id, func(p *goalRPC) error { return p.releaseInactiveRemote(nil) }); err != nil {
+				return false
+			}
+			evidence = "herdr-workspace-and-label-absent,codex-native-tree-unloaded"
+		case "claude":
+			if !h.claudeSessionEnded(check, &copyJob) && (copyJob.RemoteControl.ClaudeProcess == nil || !h.claudeProcessEnded(check, &copyJob)) {
+				return false
+			}
+			evidence = "herdr-workspace-and-label-absent,claude-native-process-ended"
+		default:
+			return false
+		}
+		after, current, bindingErr := loadNativeBindingReceipt(c.cfg.Matrix.ReceiptRoot, copyJob.DispatchKey, &copyJob, c.cfg.Inbox, nil, copyJob.Agent)
+		if bindingErr != nil || current != id || !reflect.DeepEqual(before.dispatch, after.dispatch) || !h.remoteSeatAbsent(check, &copyJob) || check.Err() != nil {
+			return false
+		}
+	}
+	return c.finishRestoredSeatRelease(n, j, evidence, true)
+}
+
+func (c *Coord) finishRestoredSeatRelease(n int, j *Job, evidence string, requireEnded bool) bool {
+	c.st.mu.Lock()
+	if c.st.Jobs[n] != j || c.hasActiveLaunchAttempt(j.DispatchKey, n) {
+		c.st.mu.Unlock()
+		return false
+	}
+	if requireEnded {
+		block, hasBlock := c.st.LaunchBlocks[n]
+		if !c.st.nativeEndedLocked(j) || !hasBlock || block.Reason == "registration_incomplete" || block.Reason == "cockpit_stop" || j.RemoteCleanup != "" || j.RemoteStopOperation != "" {
+			c.st.mu.Unlock()
+			return false
+		}
+	}
+	blockReason := c.st.LaunchBlocks[n].Reason
+	if blockReason == "" {
+		blockReason = "agent_disappeared"
+	}
+	priorCompleted, hadCompleted := c.st.CompletedRuns[n]
+	if hadCompleted && priorCompleted.DispatchKey == j.DispatchKey && priorCompleted.Phase != "observed" {
+		updated := priorCompleted
+		updated.Phase = "observed"
+		c.st.CompletedRuns[n] = updated
+	}
+	delete(c.st.Jobs, n)
+	if c.st.saveLocked() != nil {
+		c.st.Jobs[n] = j
+		if hadCompleted {
+			c.st.CompletedRuns[n] = priorCompleted
+		}
+		c.st.mu.Unlock()
+		return false
+	}
+	c.st.mu.Unlock()
+
+	c.clearRemoteControl(j)
+	c.clearClaudeWorking(j)
+	log.Printf("issue #%d: capacity released evidence=%s; launch fenced %s", n, evidence, blockReason)
+	return true
 }
 
 func (c *Coord) reapOneRestoredDeadSeat(ctx context.Context, n int, j *Job, h Host, ws herdrWorkspaceRow) bool {
@@ -561,19 +738,14 @@ func (c *Coord) reapOneRestoredDeadSeat(ctx context.Context, n int, j *Job, h Ho
 		return false
 	}
 
-	var previous launchBlock
 	had, reserved := false, false
 	rollbackBlockLocked := func() {
-		if !reserved || c.st.Jobs[n] != j || c.st.nativeEndedLocked(j) {
+		if !reserved || had || c.st.Jobs[n] != j || c.st.nativeEndedLocked(j) {
 			return
 		}
 		current := c.st.LaunchBlocks[n]
 		if current == (launchBlock{Reason: "agent_disappeared"}) {
-			if had {
-				c.st.LaunchBlocks[n] = previous
-			} else {
-				delete(c.st.LaunchBlocks, n)
-			}
+			delete(c.st.LaunchBlocks, n)
 			if c.st.saveLocked() != nil {
 				c.st.LaunchBlocks[n] = current
 			}
@@ -592,21 +764,17 @@ func (c *Coord) reapOneRestoredDeadSeat(ctx context.Context, n int, j *Job, h Ho
 				return false
 			}
 		}
-		previous, had = c.st.LaunchBlocks[n]
-		if c.st.LaunchBlocks == nil {
-			c.st.LaunchBlocks = map[int]launchBlock{}
-		}
-		if !(had && previous.Reason == "cockpit_stop") {
+		_, had = c.st.LaunchBlocks[n]
+		if !had {
+			if c.st.LaunchBlocks == nil {
+				c.st.LaunchBlocks = map[int]launchBlock{}
+			}
 			c.st.LaunchBlocks[n] = launchBlock{Reason: "agent_disappeared"}
 		}
 		if err := c.st.saveLocked(); err != nil {
 			var saved stateSaveError
-			if !(errors.As(err, &saved) && saved.afterRename) {
-				if had {
-					c.st.LaunchBlocks[n] = previous
-				} else {
-					delete(c.st.LaunchBlocks, n)
-				}
+			if !had && !(errors.As(err, &saved) && saved.afterRename) {
+				delete(c.st.LaunchBlocks, n)
 			}
 			return false
 		}
@@ -680,41 +848,22 @@ func (c *Coord) reapOneRestoredDeadSeat(ctx context.Context, n int, j *Job, h Ho
 		c.st.mu.Unlock()
 		return false
 	}
-	c.st.mu.Unlock()
-
-	// Close the empty restored workspace cleanly via non-attaching socket API.
-	// If close fails, retain the job (now fenced & ended) so the next pass retries.
-	if err := c.closeRestoredWorkspace(check, h, copyJob.Workspace, copyJob.Label, copyJob.Pane, n); err != nil {
-		log.Printf("issue #%d: restored dead seat workspace close pending; launch fenced agent_disappeared", n)
-		return false
-	}
-
-	c.st.mu.Lock()
-	if c.st.Jobs[n] != j {
-		c.st.mu.Unlock()
-		return false
-	}
-	priorCompleted, hadCompleted := c.st.CompletedRuns[n]
-	if hadCompleted && priorCompleted.DispatchKey == j.DispatchKey && priorCompleted.Phase != "observed" {
-		updated := priorCompleted
-		updated.Phase = "observed"
-		c.st.CompletedRuns[n] = updated
-	}
-	delete(c.st.Jobs, n)
-	if c.st.saveLocked() != nil {
-		c.st.Jobs[n] = j
-		if hadCompleted {
-			c.st.CompletedRuns[n] = priorCompleted
-		}
-		c.st.mu.Unlock()
-		return false
+	blockReason := c.st.LaunchBlocks[n].Reason
+	if blockReason == "" {
+		blockReason = "agent_disappeared"
 	}
 	c.st.mu.Unlock()
+	cancel()
 
-	c.clearRemoteControl(j)
-	c.clearClaudeWorking(j)
-	log.Printf("issue #%d: capacity released evidence=%s; launch fenced agent_disappeared", n, evidence)
-	return true
+	// Close the empty restored workspace cleanly via non-attaching socket API on
+	// a fresh bounded context. If close fails, retain the job (now fenced & ended)
+	// so the next pass retries or finishes release once absence is proven.
+	if err := c.closeRestoredWorkspace(ctx, h, copyJob.Workspace, copyJob.Label, copyJob.Pane, n); err != nil {
+		log.Printf("issue #%d: restored dead seat workspace close pending; launch fenced %s", n, blockReason)
+		return false
+	}
+
+	return c.finishRestoredSeatRelease(n, j, evidence, false)
 }
 
 func (c *Coord) hasUntrackedClosedOrHeldLocked(startup bool) bool {
@@ -767,14 +916,15 @@ func (c *Coord) untrackedClosedOrHeldLocked(n int, label string, h Host, startup
 	return false, ""
 }
 
-func (c *Coord) closeUntrackedClosedRestoredWorkspaces(ctx context.Context, h Host, workspaces []herdrWorkspaceRow, agents []herdrAgentRow, startup bool) {
+func (c *Coord) closeUntrackedClosedRestoredWorkspaces(ctx context.Context, h Host, workspaces []herdrWorkspaceRow, agents []herdrAgentRow, startup bool) bool {
 	dispatch, ok := h.forHerdrRole("dispatch")
 	if !ok || !sameHerdrScope(h.herdrScope(), dispatch.herdrScope()) {
-		return
+		return true
 	}
+	allClosed := true
 	for _, ws := range workspaces {
 		if ctx.Err() != nil {
-			return
+			return false
 		}
 		if ws.AgentStatus != "unknown" {
 			continue
@@ -807,13 +957,15 @@ func (c *Coord) closeUntrackedClosedRestoredWorkspaces(ctx context.Context, h Ho
 		}
 		check, cancel := context.WithTimeout(ctx, runCapacityReadBudget)
 		empty := h.restoredWorkspacePanesEmpty(check, matched, n)
-		var closeErr error
-		if empty {
-			closeErr = c.closeRestoredWorkspace(check, h, ws.ID, ws.Label, "", n)
-		}
 		cancel()
-		if empty && closeErr == nil {
+		if !empty {
+			continue
+		}
+		if closeErr := c.closeRestoredWorkspace(ctx, h, ws.ID, ws.Label, "", n); closeErr == nil {
 			log.Printf("issue #%d: closed restored empty workspace for closed/held run", n)
+		} else {
+			allClosed = false
 		}
 	}
+	return allClosed && ctx.Err() == nil
 }
