@@ -9,6 +9,7 @@ import (
 
 // Private authority has exact, case-sensitive keys, required non-null fields,
 // and bounded UTF-8 bytes. This complements the existing duplicate-key guard.
+// A field tagged ownerNative:"nullable" is a protocol value that may be null.
 func ownerNativeStrictJSON(raw []byte, out any) error {
 	if len(raw) > ownerNativeFrameLimit || !utf8.Valid(raw) || ownerNativeJSONShape(raw, reflect.TypeOf(out).Elem()) != nil {
 		return errMatrix
@@ -47,6 +48,9 @@ func ownerNativeJSONShape(raw []byte, kind reflect.Type) error {
 				if !optional {
 					return errMatrix
 				}
+				continue
+			}
+			if string(value) == "null" && field.Tag.Get("ownerNative") == "nullable" {
 				continue
 			}
 			if ownerNativeJSONShape(value, field.Type) != nil {

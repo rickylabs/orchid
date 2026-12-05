@@ -35,10 +35,18 @@ type ownerNativeInstallRequest struct {
 	IssueNumber         int                  `json:"issue_number"`
 	Target              string               `json:"target"`
 	ExpectedBriefDigest string               `json:"expected_brief_digest"`
-	Tier                string               `json:"tier"`
-	Role                string               `json:"role"`
+	Tier                string               `json:"tier,omitempty"`
+	Role                string               `json:"role,omitempty"`
 	Profile             string               `json:"profile"`
-	NativeOverride      *ownerNativeOverride `json:"ownerNativeOverride"`
+	NativeOverride      *ownerNativeOverride `json:"ownerNativeOverride,omitempty" ownerNative:"nullable"`
+	// Schema version 2 (orchid#149) is a repository-routing grant. It replaces
+	// tier and role (and the approval's matrix_revision) with the approved routing
+	// commit and digest, the task, the phase and the override. ownerNativeOverride
+	// is then present only for an env override: the owner's route.
+	Routing  *ownerNativeRoutingRef `json:"routing,omitempty"`
+	Task     string                 `json:"task,omitempty"`
+	Phase    string                 `json:"phase,omitempty"`
+	Override *routingGrantOverride  `json:"override,omitempty"`
 	// Trigger "comment" binds the grant to a /swarm comment the owner will post on
 	// the source issue Target#IssueNumber; ExpectedIssueID is that issue's node ID
 	// and ExpectedBriefDigest the sha256 of the exact comment body. Absent = an
@@ -61,11 +69,35 @@ type ownerNativePolicyAuthority struct {
 	Member   int64  `json:"member"`
 }
 
+// ownerNativeRoutingRef names the routing a v2 grant approved: the commit of the
+// target repository's harness.config.json and the sha256 of the exact document.
+type ownerNativeRoutingRef struct {
+	Commit        string `json:"commit"`
+	RoutingDigest string `json:"routing_digest"`
+}
+
+// routingGrant is the v2 request's routing grant; nil for a v1 request.
+func (r ownerNativeInstallRequest) routingGrant() *routingGrant {
+	if r.SchemaVersion != 2 || r.Routing == nil || r.Override == nil {
+		return nil
+	}
+	return &routingGrant{Commit: r.Routing.Commit, RoutingDigest: r.Routing.RoutingDigest, Task: r.Task, Phase: r.Phase, Override: *r.Override}
+}
+
+// ownerNativeMatrixRevision is the matrix revision a request's approval and
+// record bind: the configured pin for v1, none for a v2 routing grant.
+func ownerNativeMatrixRevision(r ownerNativeInstallRequest, cfg *Config) string {
+	if r.SchemaVersion == 2 {
+		return ""
+	}
+	return cfg.Matrix.Revision
+}
+
 type ownerNativeApproval struct {
 	SchemaVersion  int                       `json:"schema_version"`
 	Authorizer     string                    `json:"authorizer"`
 	Inbox          string                    `json:"inbox"`
-	MatrixRevision string                    `json:"matrix_revision"`
+	MatrixRevision string                    `json:"matrix_revision,omitempty"`
 	TargetRevision string                    `json:"target_revision"`
 	Request        ownerNativeInstallRequest `json:"request"`
 }
@@ -88,6 +120,10 @@ type ownerNativeAck struct {
 	TargetRevision string            `json:"target_revision,omitempty"`
 	Route          *ownerNativeRoute `json:"route,omitempty"`
 	RecordChecksum string            `json:"record_checksum,omitempty"`
+	// A v2 LIVE answer echoes the granted routing, task and phase.
+	Routing *ownerNativeRoutingRef `json:"routing,omitempty"`
+	Task    string                 `json:"task,omitempty"`
+	Phase   string                 `json:"phase,omitempty"`
 }
 
 type ownerNativeIssue struct {
@@ -99,7 +135,7 @@ type ownerNativeIssue struct {
 type ownerNativeGrantRecord struct {
 	SchemaVersion  int                       `json:"schema_version"`
 	Inbox          string                    `json:"inbox"`
-	MatrixRevision string                    `json:"matrix_revision"`
+	MatrixRevision string                    `json:"matrix_revision,omitempty"`
 	TargetRevision string                    `json:"target_revision"`
 	ApprovalDigest string                    `json:"approval_digest"`
 	Request        ownerNativeInstallRequest `json:"request"`
@@ -233,9 +269,19 @@ func newOwnerNativeGrantStore(ctx context.Context, cfg *Config, options ownerNat
 }
 
 func ownerNativeRequestValid(r ownerNativeInstallRequest) bool {
-	return r.SchemaVersion == 1 && actionIDPattern.MatchString(r.OperationID) && ownerNativeApprovalRef.MatchString(r.ApprovalRef) && r.IssueNumber > 0 && cleanText(r.ExpectedIssueID) && len(r.ExpectedIssueID) <= 256 &&
-		repositoryName.MatchString(r.Target) && digestPattern.MatchString(r.ExpectedBriefDigest) && budgetTierPattern.MatchString(r.Tier) &&
-		profileStem.MatchString(strings.ReplaceAll(r.Role, "_", "-")) && profileStem.MatchString(r.Profile) && validOwnerNativeOverride(r.NativeOverride) && (r.Trigger == "" || r.Trigger == ownerNativeCommentTrigger) && ownerNativeCommentBindingValid(r)
+	common := actionIDPattern.MatchString(r.OperationID) && ownerNativeApprovalRef.MatchString(r.ApprovalRef) && r.IssueNumber > 0 && cleanText(r.ExpectedIssueID) && len(r.ExpectedIssueID) <= 256 &&
+		repositoryName.MatchString(r.Target) && digestPattern.MatchString(r.ExpectedBriefDigest) && profileStem.MatchString(r.Profile) &&
+		(r.Trigger == "" || r.Trigger == ownerNativeCommentTrigger) && ownerNativeCommentBindingValid(r)
+	switch r.SchemaVersion {
+	case 1:
+		return common && budgetTierPattern.MatchString(r.Tier) && profileStem.MatchString(strings.ReplaceAll(r.Role, "_", "-")) && validOwnerNativeOverride(r.NativeOverride) &&
+			r.Routing == nil && r.Task == "" && r.Phase == "" && r.Override == nil
+	case 2:
+		// A routing grant names no tier or role; its route is resolved from the
+		// repository at admission, except an env override's owner route.
+		return common && r.Tier == "" && r.Role == "" && validRoutingGrant(r.routingGrant(), r.NativeOverride)
+	}
+	return false
 }
 
 // ownerNativeCommentBindingValid: a comment ID and its author come together and
@@ -364,7 +410,7 @@ func (s *ownerNativeGrantStore) approval(r ownerNativeInstallRequest, revision s
 		if !sourceRevision.MatchString(s.cfg.Matrix.Revision) || !s.revisionAllowed(r.Target, revision) {
 			return "", ownerNativeWhy("the matrix or target revision is not pinned")
 		}
-		raw, err := json.Marshal(ownerNativeApproval{SchemaVersion: 1, Authorizer: ownerNativeAuthorizer(r), Inbox: s.cfg.Inbox, MatrixRevision: s.cfg.Matrix.Revision, TargetRevision: revision, Request: r})
+		raw, err := json.Marshal(ownerNativeApproval{SchemaVersion: r.SchemaVersion, Authorizer: ownerNativeAuthorizer(r), Inbox: s.cfg.Inbox, MatrixRevision: ownerNativeMatrixRevision(r, s.cfg), TargetRevision: revision, Request: r})
 		if err != nil {
 			return "", errMatrix
 		}
@@ -372,8 +418,8 @@ func (s *ownerNativeGrantStore) approval(r ownerNativeInstallRequest, revision s
 	}
 	raw, err := ownerNativePrivateRead(path, *s.options.OperatorUID)
 	var a ownerNativeApproval
-	if err != nil || ownerNativeStrictJSON(raw, &a) != nil || a.SchemaVersion != 1 || a.Authorizer != ownerNativeAuthorizer(r) || a.Inbox != s.cfg.Inbox ||
-		!sourceRevision.MatchString(a.MatrixRevision) || a.MatrixRevision != s.cfg.Matrix.Revision ||
+	if err != nil || ownerNativeStrictJSON(raw, &a) != nil || a.SchemaVersion != r.SchemaVersion || a.Authorizer != ownerNativeAuthorizer(r) || a.Inbox != s.cfg.Inbox ||
+		!sourceRevision.MatchString(s.cfg.Matrix.Revision) || a.MatrixRevision != ownerNativeMatrixRevision(r, s.cfg) ||
 		a.TargetRevision != revision || !s.revisionAllowed(r.Target, a.TargetRevision) || !reflect.DeepEqual(a.Request, r) {
 		return "", ownerNativeWhy("an operator approval file exists for this launch and does not match it")
 	}
@@ -391,6 +437,9 @@ func (s *ownerNativeGrantStore) revisionAllowed(target, revision string) bool {
 // revision its first attempt recorded; checkout preparation resolves its own fresh base.
 // "" when the head cannot be read.
 func (s *ownerNativeGrantStore) installRevision(ctx context.Context, r ownerNativeInstallRequest) string {
+	if r.SchemaVersion == 2 && r.Routing != nil {
+		return r.Routing.Commit // a routing grant's evidence is the approved routing commit
+	}
 	if pin, pinned := s.cfg.Matrix.TargetRevisions[r.Target]; pinned {
 		return pin
 	}
@@ -527,7 +576,7 @@ func (s *ownerNativeGrantStore) makeRecord(ctx context.Context, r ownerNativeIns
 	if profile != r.Profile {
 		return ownerNativeGrantRecord{}, ownerNativeWhy("the brief's profile is not the approved profile")
 	}
-	input, _ := json.Marshal(MatrixGrant{Tier: r.Tier, Role: r.Role, NativeOverride: r.NativeOverride})
+	input, _ := json.Marshal(MatrixGrant{Tier: r.Tier, Role: r.Role, NativeOverride: r.NativeOverride, Routing: r.routingGrant()})
 	grant, problems := bindMatrixGrant(is.Issue, r.Target, input)
 	if len(problems) > 0 {
 		return ownerNativeGrantRecord{}, ownerNativeWhy("the grant could not be bound to the issue")
@@ -552,7 +601,7 @@ func (s *ownerNativeGrantStore) makeRecord(ctx context.Context, r ownerNativeIns
 		}
 		return ownerNativeGrantRecord{}, ownerNativeWhy("the issue cannot launch on this route (" + why + ")")
 	}
-	return ownerNativeGrantRecord{SchemaVersion: 1, Inbox: s.cfg.Inbox, MatrixRevision: s.cfg.Matrix.Revision, TargetRevision: revision, ApprovalDigest: digest, Request: r, Issue: is, Grant: grant}, nil
+	return ownerNativeGrantRecord{SchemaVersion: r.SchemaVersion, Inbox: s.cfg.Inbox, MatrixRevision: ownerNativeMatrixRevision(r, s.cfg), TargetRevision: revision, ApprovalDigest: digest, Request: r, Issue: is, Grant: grant}, nil
 }
 
 // makeCommentRecord binds a grant to a source issue before the owner posts the
@@ -585,7 +634,7 @@ func (s *ownerNativeGrantStore) makeCommentRecord(ctx context.Context, r ownerNa
 	if problems := validateMatrixConfig(ctx, copy); len(problems) > 0 {
 		return ownerNativeGrantRecord{}, ownerNativeWhy("the matrix config refuses the grant (" + problems[0].Field + ": " + problems[0].Reason + ")")
 	}
-	return ownerNativeGrantRecord{SchemaVersion: 1, Inbox: s.cfg.Inbox, MatrixRevision: s.cfg.Matrix.Revision, TargetRevision: revision, ApprovalDigest: digest, Request: r, Issue: is, Grant: grant}, nil
+	return ownerNativeGrantRecord{SchemaVersion: r.SchemaVersion, Inbox: s.cfg.Inbox, MatrixRevision: ownerNativeMatrixRevision(r, s.cfg), TargetRevision: revision, ApprovalDigest: digest, Request: r, Issue: is, Grant: grant}, nil
 }
 
 // commentGrant is the grant a comment request binds: the source issue, the
@@ -597,7 +646,7 @@ func (s *ownerNativeGrantStore) commentGrant(r ownerNativeInstallRequest, source
 			found = true
 		}
 	}
-	input, _ := json.Marshal(MatrixGrant{Tier: r.Tier, Role: r.Role, NativeOverride: r.NativeOverride})
+	input, _ := json.Marshal(MatrixGrant{Tier: r.Tier, Role: r.Role, NativeOverride: r.NativeOverride, Routing: r.routingGrant()})
 	grant, problems := bindMatrixGrant(source, r.Target, input)
 	grant.BriefDigest = r.ExpectedBriefDigest
 	return grant, found && len(problems) == 0
@@ -620,7 +669,7 @@ func (s *ownerNativeGrantStore) recordValid(record ownerNativeGrantRecord) bool 
 	if !found || profile != record.Request.Profile || !s.targetMatches(record.Issue.Issue, record.Issue.Labels, record.Request.Target) {
 		return false
 	}
-	if record.SchemaVersion != 1 || record.Inbox != s.cfg.Inbox || record.MatrixRevision != s.cfg.Matrix.Revision || !s.revisionAllowed(record.Request.Target, record.TargetRevision) || !ownerNativeRequestValid(record.Request) ||
+	if record.SchemaVersion != record.Request.SchemaVersion || record.Inbox != s.cfg.Inbox || record.MatrixRevision != ownerNativeMatrixRevision(record.Request, s.cfg) || !s.revisionAllowed(record.Request.Target, record.TargetRevision) || !ownerNativeRequestValid(record.Request) ||
 		record.Issue.Issue.Number != record.Request.IssueNumber || record.Issue.Issue.ID != record.Request.ExpectedIssueID || record.Grant.BriefDigest != record.Request.ExpectedBriefDigest || !ownerNativeIssueMatches(record.Issue, record.Issue, true) {
 		return false
 	}
@@ -633,14 +682,14 @@ func (s *ownerNativeGrantStore) recordValid(record ownerNativeGrantRecord) bool 
 			return false
 		}
 	}
-	input, _ := json.Marshal(MatrixGrant{Tier: record.Request.Tier, Role: record.Request.Role, NativeOverride: record.Request.NativeOverride})
+	input, _ := json.Marshal(MatrixGrant{Tier: record.Request.Tier, Role: record.Request.Role, NativeOverride: record.Request.NativeOverride, Routing: record.Request.routingGrant()})
 	bound, problems := bindMatrixGrant(record.Issue.Issue, record.Request.Target, input)
 	return len(problems) == 0 && reflect.DeepEqual(bound, record.Grant)
 }
 
 func (s *ownerNativeGrantStore) commentRecordValid(record ownerNativeGrantRecord) bool {
 	r := record.Request
-	if record.SchemaVersion != 1 || record.Inbox != s.cfg.Inbox || record.MatrixRevision != s.cfg.Matrix.Revision || !s.revisionAllowed(r.Target, record.TargetRevision) || !ownerNativeRequestValid(r) ||
+	if record.SchemaVersion != r.SchemaVersion || record.Inbox != s.cfg.Inbox || record.MatrixRevision != ownerNativeMatrixRevision(r, s.cfg) || !s.revisionAllowed(r.Target, record.TargetRevision) || !ownerNativeRequestValid(r) ||
 		record.Issue.Issue.Number != r.IssueNumber || record.Issue.Issue.ID != r.ExpectedIssueID || record.Issue.State != "OPEN" || record.Grant.BriefDigest != r.ExpectedBriefDigest {
 		return false
 	}
@@ -859,8 +908,10 @@ func (s *ownerNativeGrantStore) install(ctx context.Context, r ownerNativeInstal
 	}
 	s.active[r.OperationID] = record
 	ack := s.ackLocked(ctx, r.OperationID, true)
-	if ack.State == "LIVE" {
+	if ack.State == "LIVE" && ack.Route != nil {
 		log.Printf("issue #%d: owner grant %s LIVE for %s %s (%s)", r.IssueNumber, r.OperationID, ack.Route.Harness, ack.Route.Model, ack.Route.Effort)
+	} else if ack.State == "LIVE" {
+		log.Printf("issue #%d: owner grant %s LIVE for routing task %s phase %s (%s override)", r.IssueNumber, r.OperationID, r.Task, r.Phase, r.Override.Source)
 	}
 	return ack
 }
@@ -881,7 +932,7 @@ func (s *ownerNativeGrantStore) readRecordLocked(operation string) (ownerNativeG
 func (s *ownerNativeGrantStore) readBoundRecordLocked(operation string) (ownerNativeGrantRecord, []byte, error) {
 	raw, err := ownerNativePrivateRead(s.recordPath(operation), os.Getuid())
 	var record ownerNativeGrantRecord
-	if err != nil || ownerNativeStrictJSON(raw, &record) != nil || record.SchemaVersion != 1 || record.Request.OperationID != operation || !ownerNativeRequestValid(record.Request) {
+	if err != nil || ownerNativeStrictJSON(raw, &record) != nil || record.SchemaVersion != record.Request.SchemaVersion || record.Request.OperationID != operation || !ownerNativeRequestValid(record.Request) {
 		return record, nil, errMatrix
 	}
 	intentRaw, e := ownerNativePrivateRead(filepath.Join(s.subjectDir(s.requestSubject(record.Request)), ownerNativeOperationKey(operation)+".json"), os.Getuid())
@@ -902,8 +953,15 @@ func (s *ownerNativeGrantStore) ackLocked(ctx context.Context, operation string,
 	if err != nil || !s.subjectCurrent(subject, record.Issue, current, record.Grant.Repo, inert) {
 		return s.refuse(0, operation, "REFUSED", "override-invalid", "the issue changed after the grant was saved")
 	}
-	route := record.Request.NativeOverride.Route
-	live := ownerNativeAck{SchemaVersion: 1, OperationID: operation, State: "LIVE", IssueID: record.Grant.IssueID, IssueNumber: record.Request.IssueNumber, Inbox: record.Inbox, Target: record.Grant.Repo, BriefDigest: record.Grant.BriefDigest, Profile: record.Request.Profile, MatrixRevision: record.MatrixRevision, TargetRevision: record.TargetRevision, Route: &route, RecordChecksum: shaText(raw)}
+	live := ownerNativeAck{SchemaVersion: record.Request.SchemaVersion, OperationID: operation, State: "LIVE", IssueID: record.Grant.IssueID, IssueNumber: record.Request.IssueNumber, Inbox: record.Inbox, Target: record.Grant.Repo, BriefDigest: record.Grant.BriefDigest, Profile: record.Request.Profile, MatrixRevision: record.MatrixRevision, TargetRevision: record.TargetRevision, RecordChecksum: shaText(raw)}
+	if record.Request.NativeOverride != nil {
+		route := record.Request.NativeOverride.Route
+		live.Route = &route // a project or run routing grant has no fixed route: admission resolves it
+	}
+	if record.Request.SchemaVersion == 2 {
+		ref := *record.Request.Routing
+		live.Routing, live.Task, live.Phase = &ref, record.Request.Task, record.Request.Phase
+	}
 	if subject.comment {
 		return live // the brief is the comment to come; admission checks it by digest
 	}
@@ -912,7 +970,7 @@ func (s *ownerNativeGrantStore) ackLocked(ctx context.Context, operation string,
 		return s.refuse(0, operation, "UNKNOWN", "override-invalid", "the issue no longer admits exactly one owner grant")
 	}
 	request, e := prepareMatrixRequest(config, current.Issue, record.Grant.Repo, parseOverrides(current.Issue.Body))
-	if e != nil || !reflect.DeepEqual(request.NativeOverride, record.Request.NativeOverride) {
+	if e != nil || !reflect.DeepEqual(request.NativeOverride, record.Request.NativeOverride) || !reflect.DeepEqual(request.Routing, record.Grant.Routing) {
 		return s.refuse(0, operation, "UNKNOWN", "override-invalid", "the issue brief no longer carries the granted route")
 	}
 	return live

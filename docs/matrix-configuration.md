@@ -36,6 +36,10 @@ outside any Git worktree, with no symlink aliases. Config and output directories
 
 `pins` and `grants` may be empty. There is **no unconditional grant requirement** for an
 ordinary matrix-selected route. The issue/profile must still supply valid tier and role.
+A brief that names `task:`, `phase:` or `builder-run:` is not matrix-selected: it is
+resolved from the target repository's `harness.config.json`, see
+[repository routing](repository-routing.md). Its transports and served models come from
+the private top-level `routing` block.
 Privileged tiers require matching authority, and a pin that deviates from the selected route
 requires the existing trusted owner override. The builder creates neither authority nor
 pin defaults. Existing pins, grants and source/target revision pins are preserved; mismatched

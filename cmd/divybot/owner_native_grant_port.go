@@ -233,7 +233,7 @@ func ownerNativeGrantCLI(args []string, out io.Writer) int {
 	}
 	raw, err := ownerNativeReadFrame(conn)
 	var received ownerNativeAck
-	if err != nil || ownerNativeStrictJSON(raw, &received) != nil || received.SchemaVersion != 1 || received.OperationID != ack.OperationID || !ownerNativeAckValid(received) {
+	if err != nil || ownerNativeStrictJSON(raw, &received) != nil || received.OperationID != ack.OperationID || !ownerNativeAckValid(received) {
 		return emit()
 	}
 	ack = received
@@ -244,6 +244,18 @@ func ownerNativeGrantCLI(args []string, out io.Writer) int {
 }
 
 func ownerNativeAckValid(ack ownerNativeAck) bool {
+	// Only a LIVE answer to a v2 routing grant is version 2; every other answer
+	// keeps the version 1 shape.
+	if ack.SchemaVersion == 2 && ack.State == "LIVE" {
+		return ack.Reason == "" && cleanText(ack.IssueID) && ack.IssueNumber > 0 && repositoryName.MatchString(ack.Inbox) && repositoryName.MatchString(ack.Target) &&
+			digestPattern.MatchString(ack.BriefDigest) && profileStem.MatchString(ack.Profile) && ack.MatrixRevision == "" && digestPattern.MatchString(ack.RecordChecksum) &&
+			ack.Routing != nil && sourceRevision.MatchString(ack.Routing.Commit) && ack.TargetRevision == ack.Routing.Commit && digestPattern.MatchString(ack.Routing.RoutingDigest) &&
+			routingTask.MatchString(ack.Task) && containsString(routingPhases, ack.Phase) &&
+			(ack.Route == nil || validOwnerNativeOverride(&ownerNativeOverride{Authorizer: "eric", Rationale: "Private acknowledged route", Route: *ack.Route}))
+	}
+	if ack.SchemaVersion != 1 || ack.Routing != nil || ack.Task != "" || ack.Phase != "" {
+		return false
+	}
 	switch ack.State {
 	case "REVOKED":
 		return actionIDPattern.MatchString(ack.OperationID) && digestPattern.MatchString(ack.RecordChecksum) && ack.Reason == "" && ack.IssueID == "" && ack.IssueNumber == 0 && ack.Inbox == "" && ack.Target == "" && ack.BriefDigest == "" && ack.Profile == "" && ack.MatrixRevision == "" && ack.TargetRevision == "" && ack.Route == nil

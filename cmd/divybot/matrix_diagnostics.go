@@ -64,6 +64,24 @@ var matrixReasons = map[string]struct{ field, hint string }{
 	"launch-failed":                {"launch", "Inspect the registration abandonment notice and durable launch fence."},
 	"launch-inconclusive":          {"launch", "Launch effects could have occurred; inspect the durable fence and the agent before any new dispatch."},
 	"observer-unavailable":         {"route.observed", "Evaluator launch is inconclusive until independent model and session evidence exists."},
+	// Repository routing (orchid#149): a launch naming task:, phase: or builder-run:, or bound
+	// to a schema-2 owner grant, is resolved from the target repository's harness.config.json.
+	"routing-config-invalid":     {"harness.config.json", "The target repository's harness.config.json fails the Harness validator; correct the file. No route is guessed."},
+	"routing-config-unavailable": {"harness.config.json", "harness.config.json could not be read at the launch revision; an unreadable file is never treated as absent."},
+	"routing-resolution-failed":  {"matrix.source", "Verify Deno and the pinned Harness routing source; repository routing could not complete."},
+	"route-mismatch":             {"issue.harness/model/effort", "The dispatch must name exactly the route the repository routing resolves; Orchid never re-routes."},
+	"task-unknown":               {"issue.task", "Name a task the repository routing defines, or omit task: to use labels and then default."},
+	"phase-invalid":              {"issue.phase", "Use phase build, review, iterate or finalReview."},
+	"phase-not-routed":           {"routing.tasks", "The selected task does not route this phase."},
+	"no-available-model":         {"routing", "No model in the task's chain is served and available now."},
+	"review-family-unavailable":  {"routing", "A first review needs a model of a different family from the builder; none is available."},
+	"builder-family-unknown":     {"issue.builder-run", "The builder run's launched model matches no single routing model family."},
+	"builder-run-invalid":        {"issue.builder-run", "A review names exactly one dispatched builder run of this target as builder-run: orchid-<id>; other phases name none."},
+	"routing-digest-mismatch":    {"grant.routing", "The grant was approved for different routing at its commit; approve the current routing."},
+	"override-scope-refused":     {"routing.override.scopes", "The repository does not accept this override scope."},
+	"override-locked-path":       {"routing.override.locked", "The override changes a path the repository locks."},
+	"override-unapproved":        {"grant.override", "A project or run override needs exactly one approval: the repository's autoApprove with auto_approved, or an owner decision."},
+	"openrouter-price-unknown":   {"routing.openrouter", "The repository refuses heavy-priced OpenRouter models, and Orchid has no trustworthy price tier for this one; it is never treated as standard-priced."},
 }
 
 type matrixReason string
@@ -115,6 +133,16 @@ func validQuotaDetail(detail string) bool {
 // sourceRepoRefusal reports the source-repository refusals. They are posted as
 // plain notices only: the Harness reader's closed launch-state vocabulary does
 // not include them yet, and an unknown code would make it reject the record.
+// routingRefusals are the repository-routing refusals (orchid#149). Like the
+// source-repository refusals they are plain notices only until the Harness
+// reader's closed launch-state vocabulary includes them.
+var routingRefusals = map[string]bool{
+	"routing-config-invalid": true, "routing-config-unavailable": true, "routing-resolution-failed": true, "route-mismatch": true,
+	"task-unknown": true, "phase-invalid": true, "phase-not-routed": true, "no-available-model": true, "review-family-unavailable": true,
+	"builder-family-unknown": true, "builder-run-invalid": true, "routing-digest-mismatch": true, "override-scope-refused": true,
+	"override-locked-path": true, "override-unapproved": true, "openrouter-price-unknown": true,
+}
+
 func sourceRepoRefusal(reason string) bool {
 	return reason == "source-repo-invalid" || reason == "source-repo-unavailable" || reason == "source-repo-mismatch" ||
 		reason == "source-grant-missing" || reason == "brief-encoding-invalid" || reason == "source-issue-closed"
@@ -184,7 +212,7 @@ func (c *Coord) reportIssueMatrixRefusal(ctx context.Context, n int, is Issue, r
 	// An inconclusive registered launch must never be called a no-agent refusal.
 	if r.ReasonCode == "goal-prompt-unconfirmed" {
 		c.publishLaunchState(n, is, "blocked", r.ReasonCode)
-	} else if r.Status == "refused" && r.ReasonCode != "launch-failed" && !sourceRepoRefusal(r.ReasonCode) { // guard:source-repo-reader-first
+	} else if r.Status == "refused" && r.ReasonCode != "launch-failed" && !sourceRepoRefusal(r.ReasonCode) && !routingRefusals[r.ReasonCode] { // guard:source-repo-reader-first
 		c.publishLaunchState(n, is, "refused", r.ReasonCode)
 	}
 	key := shaText([]byte(is.ID + "\x00" + briefDigest(is) + "\x00" + r.ReasonCode + "\x00" + r.Cause + "\x00" + r.Detail))
@@ -268,6 +296,24 @@ func (c *Coord) reportMatrixLaunchAfterRefusal(ctx context.Context, n int, post 
 }
 
 var matrixSites = map[string]bool{
+	"routing-config.arguments":            true,
+	"routing-config.entry":                true,
+	"routing-config.listing":              true,
+	"routing-config.listing-decode":       true,
+	"routing-config.read":                 true,
+	"routing-config.encoding":             true,
+	"routing.builder-run-arguments":       true,
+	"routing.builder-run-binding":         true,
+	"routing.builder-run-dispatch":        true,
+	"routing.builder-run-id":              true,
+	"routing.builder-run-model":           true,
+	"routing.decode":                      true,
+	"routing.source-files":                true,
+	"routing.temp-create":                 true,
+	"routing.temp-write-close":            true,
+	"routing.encode-request":              true,
+	"routing.command":                     true,
+	"routing.source-changed":              true,
 	"spawn.remote-control-mode":           true,
 	"spawn.remote-control-name":           true,
 	"spawn.remote-control-prepare":        true,

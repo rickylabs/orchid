@@ -44,6 +44,7 @@ type Config struct {
 	RemoteControl           RemoteControlConfig      `json:"remote_control"`
 	OwnerNativeGrantPort    *ownerNativePortConfig   `json:"owner_native_grant_port,omitempty"`
 	Matrix                  MatrixConfig             `json:"matrix"`
+	Routing                 RoutingConfig            `json:"routing,omitempty"`                    // repository-routing discovery (orchid#149)
 	ActionRequestRoot       string                   `json:"action_request_root,omitempty"`        // separate private maildir mount
 	ActionGoalBudgetCeiling int64                    `json:"action_goal_budget_ceiling,omitempty"` // operator ceiling for raise_budget
 	Inbox                   string                   `json:"inbox"`                                // e.g. "denoland/divybot"
@@ -276,6 +277,11 @@ func loadConfig(path string) (*Config, error) {
 	if block, present := fields["unmetered_transports"]; present {
 		if string(block) == "null" || strictJSON(block, &c.UnmeteredTransports) != nil {
 			return nil, fmt.Errorf("unmetered_transports invalid or unknown field")
+		}
+	}
+	if block, present := fields["routing"]; present {
+		if string(block) == "null" || strictJSON(block, &c.Routing) != nil || len(c.Routing.validate()) > 0 {
+			return nil, fmt.Errorf("routing invalid or unknown field")
 		}
 	}
 	if block, present := fields["owner_native_grant_port"]; present {
