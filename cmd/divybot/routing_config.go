@@ -11,12 +11,14 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
-// Repository routing (orchid#149). A launch that names no matrix tier or role is
-// resolved from the target repository's harness.config.json `routing` section
-// (harness#846) at the launch commit, by the pinned Harness routing domain, and
-// admitted only when the resolved route equals the dispatch's.
+// Repository routing (orchid#149). A launch whose brief names task:, phase: or
+// builder-run:, or whose owner grant is schema version 2, is resolved from the
+// target repository's harness.config.json `routing` section (harness#846) at the
+// launch commit, by the pinned Harness routing domain, and admitted only when
+// the resolved route equals the dispatch's.
 
 // RoutingConfig is private operator configuration: divybot's own discovery of
 // which models each policy subscription serves and through which transport.
@@ -55,6 +57,12 @@ const routingConfigFile = "harness.config.json"
 // routingConfigLimit is the largest routing file divybot reads, as Cockpit does.
 const routingConfigLimit = 256 * 1024
 
+// routingOpenRouter is both the OpenCode provider id of OpenRouter and Harness's
+// OPENROUTER_SUBSCRIPTION, the subscription the policy's `openrouter` settings
+// (lastResort, allowHeavyPriced) apply to. OpenRouter is served only under that
+// name, so those settings cover every OpenRouter row.
+const routingOpenRouter = "openrouter"
+
 func (r RoutingConfig) validate() []matrixConfigProblem {
 	var out []matrixConfigProblem
 	names := make([]string, 0, len(r.Subscriptions))
@@ -67,6 +75,11 @@ func (r RoutingConfig) validate() []matrixConfigProblem {
 		field := "routing.subscriptions"
 		if !openCodeProviderID.MatchString(name) || !containsString(matrixTransports, s.Harness) || !openCodeProviderID.MatchString(s.Provider) || len(s.Models) == 0 || len(s.Models) > 256 {
 			out = append(out, matrixConfigProblem{field, "transport-provider-and-models-required"})
+			continue
+		}
+		if (name == routingOpenRouter) != (s.Provider == routingOpenRouter) {
+			// Under another name the repository's openrouter guards would not apply.
+			out = append(out, matrixConfigProblem{field, "openrouter-served-only-as-openrouter-subscription"})
 			continue
 		}
 		seen := map[string]bool{}
@@ -128,11 +141,16 @@ func readRoutingDocument(ctx context.Context, repo, revision string) (routingDoc
 	if entries[0].Type != "file" || entries[0].Size < 0 || entries[0].Size > routingConfigLimit {
 		return routingDocument{}, matrixSite("routing-config.entry", matrixReason("routing-config-invalid"))
 	}
-	text, err := readRoutingFile(ctx, repo, revision, routingConfigFile)
+	raw, err := readRoutingFileBytes(ctx, repo, revision, routingConfigFile)
 	if err != nil {
 		return routingDocument{}, matrixSite("routing-config.read", matrixReason("routing-config-unavailable"))
 	}
-	return routingDocument{Present: true, Text: text}, nil
+	// Checked as bytes: encoding the request for the bridge would otherwise turn
+	// invalid UTF-8 into U+FFFD, and the validator would accept another text.
+	if !utf8.Valid(raw) {
+		return routingDocument{}, matrixSite("routing-config.encoding", matrixReason("routing-config-invalid"))
+	}
+	return routingDocument{Present: true, Text: string(raw)}, nil
 }
 
 //go:embed routing-bridge.ts
@@ -196,6 +214,10 @@ type routingBridgeResult struct {
 	BuilderFamily string                  `json:"builderFamily,omitempty"`
 	Governed      *routingPick            `json:"governed,omitempty"`
 	Unconstrained *routingPick            `json:"unconstrained,omitempty"`
+	// PriceUnknown is the OpenRouter pick only an unknown price withheld: present
+	// when the policy refuses heavy-priced models and the resolver would otherwise
+	// have served an OpenRouter row.
+	PriceUnknown *routingPick `json:"priceUnknown,omitempty"`
 }
 
 // routingBridgeReasons is every refusal the bridge may return; anything else is
@@ -220,17 +242,20 @@ func (r routingBridgeResult) valid() bool {
 	switch r.Status {
 	case "refused":
 		return (routingBridgeReasons[r.ReasonCode] || r.ReasonCode == "routing-resolution-failed") && r.Governed == nil && r.Unconstrained == nil &&
-			(r.RoutingDigest == "" || digestPattern.MatchString(r.RoutingDigest))
+			r.PriceUnknown == nil && (r.RoutingDigest == "" || digestPattern.MatchString(r.RoutingDigest))
 	case "validated", "resolved":
 		if r.ReasonCode != "" || (r.Source != "file" && r.Source != "default") || !digestPattern.MatchString(r.RoutingDigest) ||
 			!routingTask.MatchString(r.Task) || (r.TaskSource != "explicit" && r.TaskSource != "labels" && r.TaskSource != "default") {
 			return false
 		}
 		if r.Status == "validated" {
-			return r.Governed == nil && r.Unconstrained == nil && r.Override == nil && r.Phase == "" && r.BuilderFamily == ""
+			return r.Governed == nil && r.Unconstrained == nil && r.PriceUnknown == nil && r.Override == nil && r.Phase == "" && r.BuilderFamily == ""
 		}
 		if !containsString(routingPhases, r.Phase) || r.Governed == nil || r.Unconstrained == nil || !r.Governed.valid() || !r.Unconstrained.valid() ||
 			(r.BuilderFamily != "" && !cleanText(r.BuilderFamily)) {
+			return false
+		}
+		if p := r.PriceUnknown; p != nil && (!p.OK || !p.valid() || p.Subscription != routingOpenRouter) {
 			return false
 		}
 		return r.Override == nil || (digestPattern.MatchString(r.Override.EffectiveDigest) && len(r.Override.Changed) > 0 && len(r.Override.Changed) <= 256)

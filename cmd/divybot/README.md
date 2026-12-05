@@ -139,7 +139,8 @@ vocabulary; app projection requires a separate reader and decoder change.
 A brief that names `task:`, `phase:` or `builder-run:` is resolved from the target
 repository's `harness.config.json` at the launch commit, not from the matrix. Its
 dispatch must name exactly the resolved harness, model and effort. See
-[`docs/repository-routing.md`](../../docs/repository-routing.md).
+[`docs/repository-routing.md`](../../docs/repository-routing.md). Its tests need the pinned
+Harness checkout: `export ROUTING_HARNESS_SOURCE="$(python3 scripts/fetch-routing-harness.py "$(mktemp -d)")"`.
 
 For new Codex dispatches, divybot reads the official session report again after
 prompt delivery and records the authoritative identity in the existing private

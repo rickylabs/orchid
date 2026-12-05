@@ -70,9 +70,6 @@ func TestMain(m *testing.M) {
 	toolShimDir = dir
 	os.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH")) // guard:tool-shims
 	code := m.Run()
-	for _, cleanup := range testCleanups {
-		cleanup()
-	}
 	_ = os.RemoveAll(dir)
 	os.Exit(code)
 }

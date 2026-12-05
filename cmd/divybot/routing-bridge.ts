@@ -35,6 +35,7 @@ async function main(): Promise<unknown> {
   const resolver = await harness("domain/model-routing/resolve.ts");
   const overlay = await harness("domain/model-routing/override.ts");
   const latest = await harness("domain/model-routing/latest.ts");
+  const { OPENROUTER_SUBSCRIPTION } = await harness("domain/model-routing/policy.ts");
 
   // No file: the default document `harness-config init` would write. A file: the strict validator.
   const source = typeof input.configText === "string" ? "file" : "default";
@@ -91,10 +92,24 @@ async function main(): Promise<unknown> {
   const pick = (r: any) => r.ok
     ? { ok: true, role: r.role, model: r.model, modelId: r.modelId, family: r.family, subscription: r.subscription, skipped: r.skipped.length }
     : { ok: false, reasonCode: DISPATCH_REFUSALS[r.code] ?? "routing-resolution-failed", role: r.role ?? "" };
+  // divybot has no trustworthy price tier for an OpenRouter model, so it never offers one as
+  // standard-priced. Where the policy refuses the heavy-priced tier, every OpenRouter row is
+  // offered as heavy-priced and the Harness guard withholds it: unknown fails closed.
+  const unpriced = !policy.openrouter.allowHeavyPriced;
+  type Row = { id: string; subscription: string; available: boolean };
+  const priced = (rows: Row[]) => rows.map((row) => unpriced && row.subscription === OPENROUTER_SUBSCRIPTION ? { ...row, heavyPriced: true } : row);
+  const governed = resolve(priced(input.catalogue));
+  // The pick only an unknown price withheld: what the resolver would serve if those rows were
+  // standard-priced. divybot refuses a dispatch naming it as openrouter-price-unknown.
+  const optimistic = unpriced ? resolve(input.catalogue) : null;
+  const priceUnknown = optimistic?.ok && optimistic.subscription === OPENROUTER_SUBSCRIPTION &&
+      !(governed.ok && governed.modelId === optimistic.modelId && governed.subscription === optimistic.subscription)
+    ? pick(optimistic) : undefined;
   return {
     status: "resolved", ...head, phase: input.phase, override, autoApprove: policy.override.autoApprove,
     ...(builderFamily === undefined ? {} : { builderFamily }),
-    governed: pick(resolve(input.catalogue)), unconstrained: pick(resolve(input.unconstrained)),
+    governed: pick(governed), unconstrained: pick(resolve(priced(input.unconstrained))),
+    ...(priceUnknown === undefined ? {} : { priceUnknown }),
   };
 }
 

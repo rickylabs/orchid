@@ -277,6 +277,9 @@ func (l routingLaunch) resolve(ctx context.Context) (matrixRoute, *routingRecord
 			override.EffectiveDigest = result.Override.EffectiveDigest
 		}
 		if !result.Governed.OK {
+			if l.priceWithheld(result, o) {
+				return matrixRoute{}, nil, matrixReason("openrouter-price-unknown")
+			}
 			if result.Unconstrained.OK {
 				if s, known := l.routing.Subscriptions[result.Unconstrained.Subscription]; known && !l.available(s) {
 					return matrixRoute{}, nil, errRoutingQuota
@@ -292,9 +295,23 @@ func (l routingLaunch) resolve(ctx context.Context) (matrixRoute, *routingRecord
 	}
 	route.Digest = result.RoutingDigest
 	if !dispatchNames(route, o, req.owner) {
+		if !env && l.priceWithheld(result, o) {
+			return matrixRoute{}, nil, matrixReason("openrouter-price-unknown")
+		}
 		return matrixRoute{}, nil, matrixReason("route-mismatch") // never re-routed
 	}
 	return route, record, nil
+}
+
+// priceWithheld reports whether the dispatch names exactly the OpenRouter route
+// that only an unknown price withheld. divybot has no trustworthy price tier, so
+// that route is refused, with this reason rather than as a mismatch.
+func (l routingLaunch) priceWithheld(result routingBridgeResult, o Overrides) bool {
+	if result.PriceUnknown == nil {
+		return false
+	}
+	route, known := l.routing.launchedRoute(*result.PriceUnknown)
+	return known && dispatchNames(route, o, l.req.owner)
 }
 
 // routingAdmission is live admission of a routing launch: the governed catalogue

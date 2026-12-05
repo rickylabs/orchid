@@ -64,8 +64,8 @@ var matrixReasons = map[string]struct{ field, hint string }{
 	"launch-failed":                {"launch", "Inspect the registration abandonment notice and durable launch fence."},
 	"launch-inconclusive":          {"launch", "Launch effects could have occurred; inspect the durable fence and the agent before any new dispatch."},
 	"observer-unavailable":         {"route.observed", "Evaluator launch is inconclusive until independent model and session evidence exists."},
-	// Repository routing (orchid#149): a launch with no tier or role is resolved from the
-	// target repository's harness.config.json at the launch revision.
+	// Repository routing (orchid#149): a launch naming task:, phase: or builder-run:, or bound
+	// to a schema-2 owner grant, is resolved from the target repository's harness.config.json.
 	"routing-config-invalid":     {"harness.config.json", "The target repository's harness.config.json fails the Harness validator; correct the file. No route is guessed."},
 	"routing-config-unavailable": {"harness.config.json", "harness.config.json could not be read at the launch revision; an unreadable file is never treated as absent."},
 	"routing-resolution-failed":  {"matrix.source", "Verify Deno and the pinned Harness routing source; repository routing could not complete."},
@@ -81,6 +81,7 @@ var matrixReasons = map[string]struct{ field, hint string }{
 	"override-scope-refused":     {"routing.override.scopes", "The repository does not accept this override scope."},
 	"override-locked-path":       {"routing.override.locked", "The override changes a path the repository locks."},
 	"override-unapproved":        {"grant.override", "A project or run override needs exactly one approval: the repository's autoApprove with auto_approved, or an owner decision."},
+	"openrouter-price-unknown":   {"routing.openrouter", "The repository refuses heavy-priced OpenRouter models, and Orchid has no trustworthy price tier for this one; it is never treated as standard-priced."},
 }
 
 type matrixReason string
@@ -139,7 +140,7 @@ var routingRefusals = map[string]bool{
 	"routing-config-invalid": true, "routing-config-unavailable": true, "routing-resolution-failed": true, "route-mismatch": true,
 	"task-unknown": true, "phase-invalid": true, "phase-not-routed": true, "no-available-model": true, "review-family-unavailable": true,
 	"builder-family-unknown": true, "builder-run-invalid": true, "routing-digest-mismatch": true, "override-scope-refused": true,
-	"override-locked-path": true, "override-unapproved": true,
+	"override-locked-path": true, "override-unapproved": true, "openrouter-price-unknown": true,
 }
 
 func sourceRepoRefusal(reason string) bool {
@@ -300,6 +301,7 @@ var matrixSites = map[string]bool{
 	"routing-config.listing":              true,
 	"routing-config.listing-decode":       true,
 	"routing-config.read":                 true,
+	"routing-config.encoding":             true,
 	"routing.builder-run-arguments":       true,
 	"routing.builder-run-binding":         true,
 	"routing.builder-run-dispatch":        true,

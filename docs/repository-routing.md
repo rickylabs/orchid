@@ -25,9 +25,9 @@ A brief that mixes routing keys with `tier:`, `role:` or `pin:` is refused as
 1. **Read.** divybot reads `harness.config.json` at the launch commit: the commit a v2
    grant approved, otherwise the optional `matrix.target_revisions` pin, otherwise the
    default-branch head. With no file, it uses the default document that
-   `harness-config init` writes. A file that fails the Harness validator is refused as
-   `routing-config-invalid`. A file that cannot be read is refused as
-   `routing-config-unavailable`; an unreadable file is never treated as absent.
+   `harness-config init` writes. A file that fails the Harness validator, or whose bytes
+   are not valid UTF-8, is refused as `routing-config-invalid`. A file that cannot be read
+   is refused as `routing-config-unavailable`; an unreadable file is never treated as absent.
 2. **Resolve.** The pinned Harness routing domain validates the file, selects the
    task, applies any override (`applyOverride`) and resolves the chain (`resolveDispatch`).
    It runs in a Deno child process from `matrix.source` at `matrix.revision`, with the
@@ -55,6 +55,19 @@ receives no effort flag, and the dispatch must omit `effort:` or name
 When the step that would serve the launch is withheld only by quota or provider
 capacity, the refusal is `quota-unavailable`, as in matrix mode.
 
+### OpenRouter price
+
+Harness withholds an OpenRouter row that is heavy-priced when the policy sets
+`openrouter.allowHeavyPriced: false`, which is also the default document's value.
+divybot has no trustworthy price tier for any OpenRouter model, so it never offers one as
+standard-priced. When the final policy refuses heavy-priced models, every OpenRouter row is
+offered as heavy-priced, and the Harness guard withholds it. The chain then moves on, as it
+does for any heavy-priced row.
+
+A dispatch that names the OpenRouter route that only this unknown price withheld is refused
+as `openrouter-price-unknown`. When the policy allows heavy-priced models, price does not
+matter and OpenRouter rows are offered as they are.
+
 ## Private `routing` configuration
 
 The repository file names subscriptions and their order. It never says which transport
@@ -76,7 +89,9 @@ private dispatcher configuration:
 ```
 
 Keys are exact and unknown fields are refused. No model id is compiled into divybot.
-OpenCode rows launch as `<provider>/<model>`. With no `routing` block, routing launches
+OpenCode rows launch as `<provider>/<model>`. OpenRouter (provider `openrouter`) is served
+only under the subscription name `openrouter`, and that name serves only OpenRouter. That
+is the subscription the policy's `openrouter` settings apply to. With no `routing` block, routing launches
 have an empty catalogue and are refused as `no-available-model`. When the block is
 present, `divybot matrix validate` also requires the Harness routing sources in
 `matrix.source`.
@@ -141,11 +156,20 @@ vocabulary includes them.
 - `route-mismatch`, `task-unknown`, `phase-invalid`, `phase-not-routed`, `no-available-model`
 - `review-family-unavailable`, `builder-family-unknown`, `builder-run-invalid`
 - `routing-digest-mismatch`, `override-scope-refused`, `override-locked-path`, `override-unapproved`
+- `openrouter-price-unknown`
 
 ## Pinned Harness
 
 The routing domain is consumed from `matrix.source` at `matrix.revision`, the same
 checkout the matrix bridge reads. That revision must contain harness#846 (merged in
-harness#847). The tests fetch the commit named in
-`cmd/divybot/testdata/routing/harness-revision`, or use `ROUTING_HARNESS_SOURCE`, which
-must be a clean checkout at that commit.
+harness#847). The launch path only reads that local checkout and never fetches Harness.
+
+The tests import the same domain from `ROUTING_HARNESS_SOURCE`, which must be a clean
+checkout at the commit in `cmd/divybot/testdata/routing/harness-revision`. They never
+fetch it themselves. Without the variable they skip, except under `CI`, where they fail.
+CI prepares the checkout once per job with a bounded fetch. Locally, from the repository
+root:
+
+```sh
+export ROUTING_HARNESS_SOURCE="$(python3 scripts/fetch-routing-harness.py "$(mktemp -d)")"
+```

@@ -427,8 +427,14 @@ func profilePath(profile string) string { return "profiles/" + profile + ".md" }
 
 // readRoutingFile reads only a pinned revision; content and private filenames never reach logs.
 func readRoutingFile(ctx context.Context, repo, revision, name string) (string, error) {
+	decoded, err := readRoutingFileBytes(ctx, repo, revision, name)
+	return string(decoded), err
+}
+
+// readRoutingFileBytes is readRoutingFile's exact bytes, before any conversion to text.
+func readRoutingFileBytes(ctx context.Context, repo, revision, name string) ([]byte, error) {
 	if !repositoryName.MatchString(repo) || !sourceRevision.MatchString(revision) || filepath.IsAbs(name) || strings.Contains(name, "\\") || filepath.ToSlash(filepath.Clean(name)) != name || strings.HasPrefix(name, "../") {
-		return "", matrixSite("routing-file.arguments", errMatrix)
+		return nil, matrixSite("routing-file.arguments", errMatrix)
 	}
 	data, e := matrixCommand(ctx, "", "gh", nil, "api", "repos/"+repo+"/contents/"+name+"?ref="+revision)
 	var file struct {
@@ -437,16 +443,16 @@ func readRoutingFile(ctx context.Context, repo, revision, name string) (string, 
 		Type     string `json:"type"`
 	}
 	if e != nil {
-		return "", matrixSite("routing-file.command", e)
+		return nil, matrixSite("routing-file.command", e)
 	}
 	if json.Unmarshal(data, &file) != nil || file.Encoding != "base64" || file.Type != "file" {
-		return "", matrixSite("routing-file.response", errMatrix)
+		return nil, matrixSite("routing-file.response", errMatrix)
 	}
 	decoded, e := base64.StdEncoding.DecodeString(strings.ReplaceAll(file.Content, "\n", ""))
 	if e != nil || len(decoded) > 256*1024 {
-		return "", matrixSite("routing-file.base64", errMatrix)
+		return nil, matrixSite("routing-file.base64", errMatrix)
 	}
-	return string(decoded), nil
+	return decoded, nil
 }
 
 func prepareMatrixRequest(cfg MatrixConfig, is Issue, repo string, o Overrides) (matrixRequest, error) {

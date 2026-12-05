@@ -2,13 +2,12 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 )
@@ -16,15 +15,6 @@ import (
 // Repository routing tests (orchid#149) run the real bridge over the pinned
 // Harness routing domain. Model ids come only from JSON fixtures or from the
 // routing document itself; none is written here.
-
-// testCleanups run once after the whole package (see TestMain).
-var testCleanups []func()
-
-var routingHarness struct {
-	once sync.Once
-	dir  string
-	err  string
-}
 
 func routingHarnessRevision(t *testing.T) string {
 	t.Helper()
@@ -36,38 +26,28 @@ func routingHarnessRevision(t *testing.T) string {
 	return revision
 }
 
-// routingHarnessSource is a clean Harness checkout at the pinned revision:
-// ROUTING_HARNESS_SOURCE when set, else a shallow fetch of the public repository.
+// routingHarnessSetup is the one-line local setup the tests and docs name.
+const routingHarnessSetup = `export ROUTING_HARNESS_SOURCE="$(python3 scripts/fetch-routing-harness.py "$(mktemp -d)")"`
+
+// routingHarnessSource is the clean Harness checkout at the pinned revision that
+// ROUTING_HARNESS_SOURCE names; it is a setup input, and tests never fetch.
+// Without it the routing tests skip, except in CI, where they fail.
 func routingHarnessSource(t *testing.T) MatrixConfig {
 	t.Helper()
 	revision := routingHarnessRevision(t)
-	routingHarness.once.Do(func() {
-		if dir := os.Getenv("ROUTING_HARNESS_SOURCE"); dir != "" {
-			routingHarness.dir = dir
-			return
+	dir := os.Getenv("ROUTING_HARNESS_SOURCE")
+	if dir == "" {
+		message := "ROUTING_HARNESS_SOURCE is unset; from the repository root run: " + routingHarnessSetup
+		if os.Getenv("CI") != "" {
+			t.Fatal(message)
 		}
-		dir, err := os.MkdirTemp("", "orchid-routing-harness-")
-		if err != nil {
-			routingHarness.err = "temporary checkout unavailable"
-			return
-		}
-		testCleanups = append(testCleanups, func() { _ = os.RemoveAll(dir) })
-		for _, args := range [][]string{{"init", "-q"}, {"fetch", "-q", "--depth", "1", "https://github.com/rickylabs/harness", revision}, {"-c", "advice.detachedHead=false", "checkout", "-q", "FETCH_HEAD"}} {
-			cmd := exec.Command("git", args...)
-			cmd.Dir = dir
-			if out, err := cmd.CombinedOutput(); err != nil {
-				routingHarness.err = "pinned Harness fetch failed: " + strings.TrimSpace(string(out))
-				return
-			}
-		}
-		routingHarness.dir = dir
-	})
-	if routingHarness.err != "" {
-		t.Fatal(routingHarness.err)
+		t.Skip(message)
 	}
-	cfg := MatrixConfig{Source: routingHarness.dir, Revision: revision}
-	if sourceCheck(context.Background(), cfg) != nil || !routingSourceFiles(cfg.Source) {
-		t.Fatal("Harness checkout is not clean at the pinned revision or lacks the routing domain")
+	cfg := MatrixConfig{Source: dir, Revision: revision}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if sourceCheck(ctx, cfg) != nil || !routingSourceFiles(cfg.Source) {
+		t.Fatal("ROUTING_HARNESS_SOURCE is not a clean Harness checkout at testdata/routing/harness-revision with the routing domain")
 	}
 	return cfg
 }
@@ -158,7 +138,8 @@ func newRoutingFixture(t *testing.T, doc *string) routingFixture {
 func (f routingFixture) attempt(t *testing.T, body string, labels ...string) bool {
 	t.Helper()
 	is := Issue{ID: "routing-node", Number: 1, Title: "Synthetic routing task", Body: body, Labels: labels}
-	_, ok := f.c.matrixAttempt(context.Background(), 1, is, Target{Repo: "example/project"}, map[string]int{"claude": 1, "codex": 1}, f.deps)
+	budget := map[string]int{"claude": 1, "codex": 1, "opencode": 1, "opencode:" + routingOpenRouter: 1}
+	_, ok := f.c.matrixAttempt(context.Background(), 1, is, Target{Repo: "example/project"}, budget, f.deps)
 	return ok
 }
 
@@ -642,6 +623,10 @@ func TestRoutingBridgeResultIsStrict(t *testing.T) {
 		"bad-phase":       func(r *routingBridgeResult) { r.Phase = "deploy" },
 		"refused-pick-id": func(r *routingBridgeResult) { r.Unconstrained.ModelID = "leaked" },
 		"newline-model":   func(r *routingBridgeResult) { r.Governed.Model = "a\nb" },
+		"price-refused": func(r *routingBridgeResult) {
+			r.PriceUnknown = &routingPick{OK: false, ReasonCode: "no-available-model"}
+		},
+		"price-elsewhere": func(r *routingBridgeResult) { p := *r.Governed; r.PriceUnknown = &p },
 	} {
 		r := good
 		g, u := *good.Governed, *good.Unconstrained
@@ -650,6 +635,11 @@ func TestRoutingBridgeResultIsStrict(t *testing.T) {
 		if r.valid() {
 			t.Fatalf("%s accepted", name)
 		}
+	}
+	priced := good
+	priced.PriceUnknown = &routingPick{OK: true, Role: "builder", Model: "alpha", ModelID: "fixture-model", Family: "family-a", Subscription: routingOpenRouter}
+	if !priced.valid() {
+		t.Fatal("OpenRouter price-unknown pick rejected")
 	}
 	var decoded routingBridgeResult
 	if strictJSON([]byte(`{"status":"refused","reasonCode":"routing-config-invalid","extra":1}`), &decoded) == nil {
@@ -701,5 +691,110 @@ func TestRoutingPace(t *testing.T) {
 	}
 	if p := (Gov{}).routingPace(now, fresh, nil, 0, 0, interval); p != "unknown" {
 		t.Fatalf("disabled governor judged pace: %s", p)
+	}
+}
+
+// openRouterFixture serves the builder chain's first model only through
+// OpenRouter and its second through a native subscription. divybot has no price
+// tier for any OpenRouter model, so every OpenRouter row's price is unknown.
+func openRouterFixture(t *testing.T, allowHeavyPriced, fallback bool) (routingFixture, string, string) {
+	t.Helper()
+	doc := routingDocumentText(t, func(r map[string]any) {
+		r["subscriptions"] = []any{routingOpenRouter, "sub-b"}
+		r["openrouter"] = map[string]any{"lastResort": true, "allowHeavyPriced": allowHeavyPriced}
+	})
+	f := newRoutingFixture(t, &doc)
+	alpha, beta := f.rc.Subscriptions["sub-a"].Models[0], f.rc.Subscriptions["sub-b"].Models[0]
+	f.c.cfg.Routing = RoutingConfig{Subscriptions: map[string]RoutingSubscription{
+		routingOpenRouter: {Harness: "opencode", Provider: routingOpenRouter, Models: []string{alpha}},
+	}}
+	if fallback {
+		f.c.cfg.Routing.Subscriptions["sub-b"] = f.rc.Subscriptions["sub-b"]
+	}
+	f.c.cfg.OpenCode = OpenCodeConfig{Providers: map[string]OpenCodeProvider{routingOpenRouter: {MaxActive: 1}}}
+	return f, routingOpenRouter + "/" + alpha, beta
+}
+
+func TestRoutingOpenRouterHeavyPriced(t *testing.T) {
+	t.Run("allow", func(t *testing.T) {
+		// The policy allows heavy-priced OpenRouter models: price does not matter.
+		f, openRouterModel, beta := openRouterFixture(t, true, true)
+		if !f.attempt(t, swarm("task: default", "harness: opencode", "model: "+openRouterModel)) {
+			t.Fatalf("allowed OpenRouter route refused: %+v", *f.refusal)
+		}
+		if record := f.bindingRouting(t); record.Model != "alpha" || *f.agent != "opencode" {
+			t.Fatalf("allowed OpenRouter route not launched as resolved: %+v %s", record, *f.agent)
+		}
+		f, _, _ = openRouterFixture(t, true, true)
+		if f.attempt(t, swarm("task: default", "harness: codex", "model: "+beta)) || f.refusal.ReasonCode != "route-mismatch" {
+			t.Fatalf("the later step was served although OpenRouter was allowed: %+v", *f.refusal)
+		}
+	})
+	t.Run("deny", func(t *testing.T) {
+		// The policy refuses heavy-priced models: the OpenRouter step is withheld,
+		// as Harness withholds a heavy-priced row, and the chain moves on.
+		f, _, beta := openRouterFixture(t, false, true)
+		if !f.attempt(t, swarm("task: default", "harness: codex", "model: "+beta)) {
+			t.Fatalf("the step after a withheld OpenRouter row was refused: %+v", *f.refusal)
+		}
+		if record := f.bindingRouting(t); record.Model != "beta" {
+			t.Fatalf("the withheld OpenRouter step was served: %+v", record)
+		}
+	})
+	t.Run("unknown", func(t *testing.T) {
+		// An unknown price is never standard-priced: a dispatch naming the OpenRouter
+		// model is refused with the reason, with or without a later step.
+		for _, fallback := range []bool{true, false} {
+			f, openRouterModel, _ := openRouterFixture(t, false, fallback)
+			if f.attempt(t, swarm("task: default", "harness: opencode", "model: "+openRouterModel)) ||
+				f.refusal.ReasonCode != "openrouter-price-unknown" || *f.launched != nil {
+				t.Fatalf("OpenRouter model of unknown price launched (fallback %v): %+v", fallback, *f.refusal)
+			}
+		}
+	})
+}
+
+func TestRoutingOpenRouterIsTheHarnessSubscription(t *testing.T) {
+	source := routingHarnessSource(t)
+	raw, err := os.ReadFile(filepath.Join(source.Source, "packages", "routing", "src", "domain", "model-routing", "policy.ts"))
+	if err != nil || !strings.Contains(string(raw), `export const OPENROUTER_SUBSCRIPTION = "`+routingOpenRouter+`";`) {
+		t.Fatal("routingOpenRouter differs from the pinned Harness OPENROUTER_SUBSCRIPTION")
+	}
+	model := routingFixtureConfig(t).Subscriptions["sub-a"].Models[0]
+	for name, rc := range map[string]RoutingConfig{
+		"openrouter-under-another-name": {Subscriptions: map[string]RoutingSubscription{"relay": {Harness: "opencode", Provider: routingOpenRouter, Models: []string{model}}}},
+		"other-provider-as-openrouter":  {Subscriptions: map[string]RoutingSubscription{routingOpenRouter: {Harness: "opencode", Provider: "fixture", Models: []string{model}}}},
+	} {
+		if len(rc.validate()) == 0 {
+			t.Fatalf("%s accepted", name)
+		}
+	}
+	ok := RoutingConfig{Subscriptions: map[string]RoutingSubscription{routingOpenRouter: {Harness: "opencode", Provider: routingOpenRouter, Models: []string{model}}}}
+	if problems := ok.validate(); len(problems) != 0 {
+		t.Fatalf("OpenRouter subscription refused: %+v", problems)
+	}
+}
+
+func TestRoutingConfigBytesMustBeUTF8(t *testing.T) {
+	revision := strings.Repeat("d", 40)
+	bin := t.TempDir()
+	writeFixture(t, filepath.Join(bin, "gh"), "#!/bin/sh\ncase \"$2\" in\n*/contents/"+routingConfigFile+"*) cat \"$ROUTING_FILE_JSON\" ;;\n*) printf '[{\"type\":\"file\",\"size\":16}]' ;;\nesac\n")
+	_ = os.Chmod(filepath.Join(bin, "gh"), 0700)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	serve := func(content []byte) {
+		body, _ := json.Marshal(map[string]string{"type": "file", "encoding": "base64", "content": base64.StdEncoding.EncodeToString(content)})
+		path := filepath.Join(t.TempDir(), "file.json")
+		writeFixture(t, path, string(body))
+		t.Setenv("ROUTING_FILE_JSON", path)
+	}
+	serve([]byte(`{"version": 1}` + "\n"))
+	if doc, err := readRoutingDocument(context.Background(), "example/project", revision); err != nil || !doc.Present || doc.Text != `{"version": 1}`+"\n" {
+		t.Fatalf("valid UTF-8 file not read exactly: %+v %v", doc, err)
+	}
+	// Encoding the bridge request would turn these bytes into U+FFFD; they are refused first.
+	serve([]byte("{\"version\": 1, \"note\": \"\xff\xfe\"}\n"))
+	doc, err := readRoutingDocument(context.Background(), "example/project", revision)
+	if r := refusalFor(err); err == nil || doc.Present || r.ReasonCode != "routing-config-invalid" || r.Cause != "routing-config.encoding" {
+		t.Fatalf("non-UTF-8 file not refused as invalid: present=%v %+v", doc.Present, r)
 	}
 }
