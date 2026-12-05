@@ -136,6 +136,11 @@ uncertain or post-start failures retain their existing conservative handling.
 This diagnostic does not extend the shared reader's closed `issue.launchBlock`
 vocabulary; app projection requires a separate reader and decoder change.
 
+A brief that names `task:`, `phase:` or `builder-run:` is resolved from the target
+repository's `harness.config.json` at the launch commit, not from the matrix. Its
+dispatch must name exactly the resolved harness, model and effort. See
+[`docs/repository-routing.md`](../../docs/repository-routing.md).
+
 For new Codex dispatches, divybot reads the official session report again after
 prompt delivery and records the authoritative identity in the existing private
 binding. It then creates an active native goal using the assignment title and

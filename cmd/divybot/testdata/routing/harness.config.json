@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "routing": {
+    "models": {
+      "alpha": { "family": "family-a", "id": "fixture-alpha-1" },
+      "beta":  { "family": "family-b", "latest": "fixture-beta-*" },
+      "gamma": { "family": "family-a", "id": "fixture-gamma-1" }
+    },
+    "roles": {
+      "builder":      [{ "model": "alpha", "when": "on-pace" }, "beta"],
+      "docs_builder": ["beta"],
+      "reviewer":     ["gamma", "beta"],
+      "iterative":    ["beta"]
+    },
+    "tasks": {
+      "default": { "build": "builder", "review": "reviewer", "iterate": "iterative" },
+      "docs":    { "build": "docs_builder", "review": "reviewer", "iterate": "iterative", "labels": ["type:docs"] }
+    },
+    "review": {
+      "firstReview": "opposite-family",
+      "iterativeRole": "iterative",
+      "maxIterativeRounds": 3,
+      "escalateAtRounds": 5,
+      "neverBlockSolelyOn": []
+    },
+    "subscriptions": ["sub-a", "sub-b"],
+    "openrouter": { "lastResort": true, "allowHeavyPriced": false },
+    "override": {
+      "scopes": ["project", "run"],
+      "autoApprove": false,
+      "evidence": "worklog",
+      "locked": ["review.firstReview", "tasks.default.review"]
+    }
+  }
+}

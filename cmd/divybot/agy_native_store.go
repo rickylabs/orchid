@@ -180,7 +180,7 @@ func readAGYBindingAuthority(r *durableMatrixReceipt, j *Job) (string, error) {
 		!digestPattern.MatchString(binding.BriefDigest) || shaText([]byte(binding.IssueID+"\x00"+binding.Repo+"\x00"+binding.BriefDigest)) != j.DispatchKey ||
 		binding.Route.Transport != "agy" || binding.Route.Provider != r.dispatch.Provider || binding.Route.Model != r.dispatch.Model ||
 		binding.Route.Effort != r.dispatch.Effort || binding.Route.Model != j.Overrides.Model ||
-		!(binding.Route.Effort == j.Overrides.Effort || r.dispatch.MatrixSource == ownerNativeSource && binding.Route.Effort == "provider_default" && j.Overrides.Effort == "") {
+		!(binding.Route.Effort == j.Overrides.Effort || (r.dispatch.MatrixSource == ownerNativeSource || r.dispatch.MatrixSource == routingPolicySource) && binding.Route.Effort == "provider_default" && j.Overrides.Effort == "") {
 		return "", errMatrix
 	}
 	return shaText(raw), nil

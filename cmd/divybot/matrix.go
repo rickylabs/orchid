@@ -84,6 +84,9 @@ type MatrixGrant struct {
 	Authorization  *MatrixAuthority     `json:"authorization,omitempty"`
 	Override       *MatrixOverride      `json:"ownerMatrixOverride,omitempty"`
 	NativeOverride *ownerNativeOverride `json:"ownerNativeOverride,omitempty"`
+	// Routing is an owner-native v2 grant for a repository-routing launch: the
+	// approved routing commit and digest, task, phase and override source.
+	Routing *routingGrant `json:"routing,omitempty"`
 }
 type matrixRequest struct {
 	PinName           string               `json:"pinName,omitempty"`
@@ -100,6 +103,10 @@ type matrixRequest struct {
 	// The owner's own launch, proven by a verified owner-native grant. Never
 	// sent to the resolver.
 	owner bool
+	// routing marks a repository-routing launch: it is resolved from the target
+	// repository's harness.config.json, never from the matrix.
+	routing bool
+	Routing *routingGrant `json:"-"`
 }
 type matrixRoute struct {
 	Provider        string `json:"provider"`
@@ -450,6 +457,10 @@ func prepareMatrixRequest(cfg MatrixConfig, is Issue, repo string, o Overrides) 
 	if o.RoutingInvalid || o.BaseInvalid || (o.Base != "" && !validRunBase(o.Base)) {
 		return req, matrixReason("brief-routing-invalid")
 	}
+	// Repository routing and the matrix never mix in one brief (orchid#149).
+	if routingBriefKeys(o) && (o.Tier != "" || o.Role != "" || o.Pin != "" || (o.Task != "" && !routingTask.MatchString(o.Task))) {
+		return req, matrixReason("brief-routing-invalid")
+	}
 	count := 0
 	for _, grant := range cfg.Grants {
 		if grant.IssueID != is.ID || grant.Repo != repo {
@@ -471,6 +482,11 @@ func prepareMatrixRequest(cfg MatrixConfig, is Issue, repo string, o Overrides) 
 		}
 		req.Authorization, req.Override, req.NativeOverride = grant.Authorization, grant.Override, grant.NativeOverride
 		req.owner = grant.NativeOverride != nil // guard:owner-launch
+		if grant.Routing != nil && (o.Tier != "" || o.Role != "" || o.Pin != "" || grant.Tier != "" || grant.Role != "" ||
+			(o.Task != "" && o.Task != grant.Routing.Task) || routingPhase(o) != grant.Routing.Phase) {
+			return req, matrixReason("grant-conflict")
+		}
+		req.Routing = grant.Routing
 	}
 	if o.Pin != "" {
 		p, ok := cfg.Pins[o.Pin]
@@ -485,6 +501,16 @@ func prepareMatrixRequest(cfg MatrixConfig, is Issue, repo string, o Overrides) 
 		if req.Override != nil || !validOwnerNativeOverride(req.NativeOverride) {
 			return req, matrixReason("override-invalid")
 		}
+	}
+	// A brief opts into repository routing with task:, phase: or builder-run:, and a
+	// v2 grant always routes. Every other brief keeps matrix mode (profile defaults
+	// included) until O2.
+	req.routing = routingBriefKeys(o) || req.Routing != nil
+	if req.Routing != nil && (req.Authorization != nil || req.Override != nil || !validRoutingGrant(req.Routing, req.NativeOverride)) {
+		return req, matrixReason("override-invalid")
+	}
+	if req.routing && count == 1 && req.Routing == nil {
+		return req, matrixReason("grant-conflict") // a matrix grant never authorizes a routing launch
 	}
 	return req, nil
 }
@@ -509,6 +535,7 @@ type matrixReceipt struct {
 	} `json:"resolution"`
 	Requested map[string]string            `json:"requested"`
 	Observed  map[string]matrixObservation `json:"observed"`
+	Routing   *routingRecord               `json:"routing,omitempty"`
 }
 
 func receiptFor(cfg MatrixConfig, route matrixRoute) matrixReceipt {
@@ -757,6 +784,10 @@ type matrixAttemptDeps struct {
 	host      func(Target, string) (Host, bool)
 	ownerHost func(Target, string) (Host, bool)
 	head      func(context.Context, string) (string, error) // default-branch head; nil = unreadable
+	// Repository routing: the harness.config.json reader and the Harness routing
+	// bridge. nil = the production reader and bridge.
+	document  func(context.Context, string, string) (routingDocument, error)
+	route     func(context.Context, MatrixConfig, routingBridgeRequest) (routingBridgeResult, error)
 	retry     *retryExpectation
 	preflight bool
 }
@@ -813,7 +844,6 @@ func (c *Coord) matrixAttempt(ctx context.Context, n int, is Issue, target Targe
 		report = reportMatrixRefusal
 	}
 	refuse := func(code string) (string, bool) { report(refusalFor(matrixReason(code))); return "", false }
-	refuseQuota := func(detail string) (string, bool) { report(refusalForQuota(detail)); return "", false }
 	cfg, grantError := c.matrixConfigForIssue(ctx, is, target.Repo)
 	if grantError != nil {
 		report(refusalFor(grantError))
@@ -875,45 +905,24 @@ func (c *Coord) matrixAttempt(ctx context.Context, n int, is Issue, target Targe
 		report(refusalWithReason(matrixSite("attempt.profile-read", e), "profile-unavailable"))
 		return "", false
 	}
-	if req.Override != nil {
-		if !base() {
-			return refuse("target-revision-invalid")
+	now := time.Now()
+	var route matrixRoute
+	var routed *routingRecord
+	revisionOf := func() (string, bool) { ok := base(); return revision, ok }
+	if req.routing {
+		if req.Routing != nil {
+			// A v2 grant pins the routing commit the owner approved; it is the admission revision.
+			revision, based = req.Routing.Commit, true
 		}
-		req.WorklogText, e = d.read(ctx, target.Repo, revision, req.Override.WorklogPath)
-		if e != nil {
-			report(refusalWithReason(e, "override-worklog-unavailable"))
+		var admitted bool
+		if route, routed, admitted = c.routingAdmission(ctx, cfg, target, is.Labels, o, &req, budget, now, d, revisionOf, report); !admitted {
 			return "", false
 		}
-	}
-	now := time.Now()
-	quotaConditions := c.quotaAvailability(&req, budget, now)
-	for provider, limit := range c.cfg.OpenCode.Providers {
-		if limit.MaxActive > 0 && budget["opencode:"+provider] > 0 {
-			req.OpenCodeProviders = append(req.OpenCodeProviders, provider)
+	} else {
+		var admitted bool
+		if route, admitted = c.matrixModeRoute(ctx, cfg, target, &req, budget, now, d, revisionOf, report); !admitted {
+			return "", false
 		}
-	}
-	quotaDetail := strings.Join(quotaConditions, ", ")
-	route, e := resolveLaunchRoute(ctx, cfg, req, d.resolve)
-	if errors.Is(e, errEvaluatorEvidence) || (req.NativeOverride == nil && e == nil && strings.HasSuffix(route.Role, "_evaluation")) {
-		report(evaluatorRefusal())
-		return "", false
-	}
-	if e != nil {
-		if len(req.Available) == 0 && (refusalFor(e).ReasonCode == "resolution-failed" || refusalFor(e).ReasonCode == "route-unavailable") {
-			return refuseQuota(quotaDetail)
-		}
-		// With the pinned route's transport quota-blocked (left out of Available), the resolver
-		// reports what that leaves: a deviation needing an owner override, or no route. The cause
-		// is quota. Resolve once more with every transport offered; when that picks a transport
-		// the quota check blocked, report the quota condition instead.
-		if quotaOnly(ctx, d, cfg, req, len(quotaConditions) > 0) {
-			return refuseQuota(quotaDetail)
-		}
-		report(refusalFor(e))
-		return "", false
-	}
-	if !containsString(req.Available, route.Transport) {
-		return refuseQuota(quotaDetail)
 	}
 	agent := route.Transport
 	if o.Harness != "" && o.Harness != agent {
@@ -953,7 +962,7 @@ func (c *Coord) matrixAttempt(ctx context.Context, n int, is Issue, target Targe
 		o.MaxTokens, o.MaxTokensPresent = "", false
 	}
 	o.Model, o.Effort, o.Harness, o.Tier, o.Role = route.Model, route.Effort, agent, route.Tier, route.Role
-	if req.NativeOverride != nil && o.Effort == "provider_default" {
+	if (req.NativeOverride != nil || req.routing) && o.Effort == "provider_default" {
 		o.Effort = "" // Native default is an omitted flag, not a Harness effort substitution.
 	}
 	if agent == "codex" {
@@ -991,7 +1000,8 @@ func (c *Coord) matrixAttempt(ctx context.Context, n int, is Issue, target Targe
 		Request                                                          matrixRequest
 		Route                                                            matrixRoute
 		AdmissionRevision                                                string
-	}{is.ID, target.Repo, briefDigest(is), profileRevision, shaText([]byte(req.ProfileText)), host.Name, req, route, revision}
+		Routing                                                          *routingRecord `json:",omitempty"`
+	}{is.ID, target.Repo, briefDigest(is), profileRevision, shaText([]byte(req.ProfileText)), host.Name, req, route, revision, routed}
 	// Same brief cannot be automatically launched twice, including after ambiguous transport failure.
 	key := shaText([]byte(is.ID + "\x00" + target.Repo + "\x00" + briefDigest(is)))
 	if d.retry != nil {
@@ -1002,6 +1012,14 @@ func (c *Coord) matrixAttempt(ctx context.Context, n int, is Issue, target Targe
 	if req.NativeOverride != nil {
 		receipt = receiptForOwnerNative(route, req.NativeOverride)
 		matrixSource, matrixRevision = ownerNativeSource, ""
+	}
+	if routed != nil {
+		// Repository routing names its file commit and digest, never a matrix revision.
+		receipt = receiptForRouting(route, routed, req.NativeOverride)
+		matrixSource, matrixRevision = routingPolicySource, ""
+		if req.NativeOverride != nil {
+			matrixSource = ownerNativeSource // an env route is the owner's choice, as before
+		}
 	}
 	handle, e := d.persist(cfg.ReceiptRoot, key, command, receipt, binding, owner)
 	if e != nil {
@@ -1059,6 +1077,59 @@ func (c *Coord) matrixAttempt(ctx context.Context, n int, is Issue, target Targe
 	}
 	c.publishLaunchState(n, is, "launched", "")
 	return route.Transport, true
+}
+
+// matrixModeRoute resolves a tier/role launch from the pinned Harness matrix (kept
+// until O2) and checks the selected transport against admission quota.
+func (c *Coord) matrixModeRoute(ctx context.Context, cfg MatrixConfig, target Target, req *matrixRequest, budget map[string]int,
+	now time.Time, d matrixAttemptDeps, revisionOf func() (string, bool), report func(matrixRefusal)) (matrixRoute, bool) {
+	refuse := func(code string) (matrixRoute, bool) {
+		report(refusalFor(matrixReason(code)))
+		return matrixRoute{}, false
+	}
+	refuseQuota := func(detail string) (matrixRoute, bool) { report(refusalForQuota(detail)); return matrixRoute{}, false }
+	if req.Override != nil {
+		revision, ok := revisionOf()
+		if !ok {
+			return refuse("target-revision-invalid")
+		}
+		var e error
+		req.WorklogText, e = d.read(ctx, target.Repo, revision, req.Override.WorklogPath)
+		if e != nil {
+			report(refusalWithReason(e, "override-worklog-unavailable"))
+			return matrixRoute{}, false
+		}
+	}
+	quotaConditions := c.quotaAvailability(req, budget, now)
+	for provider, limit := range c.cfg.OpenCode.Providers {
+		if limit.MaxActive > 0 && budget["opencode:"+provider] > 0 {
+			req.OpenCodeProviders = append(req.OpenCodeProviders, provider)
+		}
+	}
+	quotaDetail := strings.Join(quotaConditions, ", ")
+	route, e := resolveLaunchRoute(ctx, cfg, *req, d.resolve)
+	if errors.Is(e, errEvaluatorEvidence) || (req.NativeOverride == nil && e == nil && strings.HasSuffix(route.Role, "_evaluation")) {
+		report(evaluatorRefusal())
+		return matrixRoute{}, false
+	}
+	if e != nil {
+		if len(req.Available) == 0 && (refusalFor(e).ReasonCode == "resolution-failed" || refusalFor(e).ReasonCode == "route-unavailable") {
+			return refuseQuota(quotaDetail)
+		}
+		// With the pinned route's transport quota-blocked (left out of Available), the resolver
+		// reports what that leaves: a deviation needing an owner override, or no route. The cause
+		// is quota. Resolve once more with every transport offered; when that picks a transport
+		// the quota check blocked, report the quota condition instead.
+		if quotaOnly(ctx, d, cfg, *req, len(quotaConditions) > 0) {
+			return refuseQuota(quotaDetail)
+		}
+		report(refusalFor(e))
+		return matrixRoute{}, false
+	}
+	if !containsString(req.Available, route.Transport) {
+		return refuseQuota(quotaDetail)
+	}
+	return route, true
 }
 
 // Native subscription meters keep their published v1 contract. OpenCode
