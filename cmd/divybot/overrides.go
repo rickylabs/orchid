@@ -14,6 +14,8 @@ package main
 //	max-tokens: 500k
 //	timeout: 45m
 //	profile: netscript-dev
+//	task: complex           # routes from harness.config.json instead of tier/role
+//	phase: build            # build | review | iterate | finalReview
 //
 //	Focus on the parser only, skip the docs.
 //
@@ -36,6 +38,13 @@ type Overrides struct {
 	Role             string `json:"role,omitempty"`
 	Pin              string `json:"pin,omitempty"`
 	RoutingInvalid   bool   `json:"-"`
+	// Task, Phase and BuilderRun select a route from the target repository's
+	// harness.config.json (orchid#149). Task names a routing.tasks entry; Phase is
+	// build, review, iterate or finalReview; BuilderRun names the build run a
+	// review phase reviews, so its actual model decides the opposite family.
+	Task       string `json:"task,omitempty"`
+	Phase      string `json:"phase,omitempty"`
+	BuilderRun string `json:"builder_run,omitempty"`
 	// Repo is the source repository the work belongs to (owner/name). When set it
 	// alone chooses the target; the inbox issue is only the dispatch binding.
 	Repo        string `json:"repo,omitempty"`
@@ -115,7 +124,7 @@ func parseOverrides(text string) Overrides {
 					canonical = "router"
 				}
 				switch canonical {
-				case "tier", "role", "pin", "profile", "model", "effort", "harness", "router", "base":
+				case "tier", "role", "pin", "profile", "model", "effort", "harness", "router", "base", "task", "phase", "builder-run":
 					if seenRouting[canonical] || val == "" {
 						o.RoutingInvalid = true
 					}
@@ -133,6 +142,12 @@ func parseOverrides(text string) Overrides {
 					o.Role = strings.ReplaceAll(val, "-", "_")
 				case "pin":
 					o.Pin = val
+				case "task":
+					o.Task = val
+				case "phase":
+					o.Phase = val
+				case "builder-run":
+					o.BuilderRun = val
 				case "harness", "agent":
 					o.Harness = strings.ToLower(val)
 				case "model":

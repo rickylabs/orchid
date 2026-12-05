@@ -1,0 +1,6 @@
+{
+  "subscriptions": {
+    "sub-a": { "harness": "claude", "provider": "fixture-a", "models": ["fixture-alpha-1", "fixture-gamma-1"] },
+    "sub-b": { "harness": "codex", "provider": "fixture-b", "models": ["fixture-beta-2"] }
+  }
+}

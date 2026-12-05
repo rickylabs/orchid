@@ -59,6 +59,15 @@ The install request has these required, non-null, case-sensitive fields:
 | `tier`, `role`, `profile` | Exact approved routing and profile scope. |
 | `ownerNativeOverride` | Existing Eric-authorized rationale and complete native route. |
 
+Schema version 2 (orchid#149) is a repository-routing grant. It replaces `tier`,
+`role` and the approval's `matrix_revision` with `routing {commit, routing_digest}`,
+`task`, `phase` and `override {source, id, patch_digest, decision_digest, auto_approved}`.
+`id`, `patch_digest` and `decision_digest` may be `null`. `ownerNativeOverride` is
+required only for an `env` override. See [repository routing](repository-routing.md#owner-grants-schema-version-2).
+A v2 approval file has `schema_version: 2` and no `matrix_revision`, and its
+`target_revision` is the routing commit. Only a LIVE answer to a v2 install has
+`schema_version: 2`.
+
 The approval file is `<approval_ref>.json`, mode 0600, with fields
 `schema_version: 1`, `authorizer: "eric"`, `inbox`, `matrix_revision`,
 `target_revision`, and `request` containing the exact request above. Both revisions

@@ -21,6 +21,13 @@ jobs:
       - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
         with:
           deno-version: v2.9.6
+      # Repository-routing tests import the pinned public Harness routing domain:
+      # fetched once here (bounded), never by the tests or the launch path.
+      - name: Pinned Harness routing source
+        timeout-minutes: 10
+        run: |
+          source="$(python3 scripts/fetch-routing-harness.py "$RUNNER_TEMP/routing-harness")"
+          echo "ROUTING_HARNESS_SOURCE=$source" >> "$GITHUB_ENV"
       - name: Dispatcher and bridge tests
         run: go test -race ./...
       - name: Isolated owner endpoint two-UID kernel test
@@ -48,15 +55,22 @@ jobs:
       - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
         with:
           deno-version: v2.9.6
+      - name: Pinned Harness routing source
+        timeout-minutes: 10
+        run: |
+          source="$(python3 scripts/fetch-routing-harness.py "$RUNNER_TEMP/routing-harness")"
+          echo "ROUTING_HARNESS_SOURCE=$source" >> "$GITHUB_ENV"
       - name: Root Bookworm stale sockets and unprivileged full suite
         run: |
           docker run --rm --user 0:0 \
             --mount "type=bind,source=$PWD,target=/src,readonly" \
+            --mount "type=bind,source=$ROUTING_HARNESS_SOURCE,target=/harness-src,readonly" \
             --mount "type=bind,source=$(realpath "$(command -v deno)"),target=/usr/local/bin/deno,readonly" \
             golang:bookworm sh -eu -c '
               umask 0022
-              mkdir /work
+              mkdir /work /harness
               cp -R /src/. /work/
+              cp -R /harness-src/. /harness/
               cd /work
               id
               go version
@@ -66,8 +80,8 @@ jobs:
               # The general suite has chmod-based denial fixtures: run it with
               # ordinary DAC, as in matrix-gate, rather than root bypass.
               mkdir /tmp/fixture-home
-              chown -R nobody:nogroup /work /tmp/fixture-home
-              runuser -u nobody -- env HOME=/tmp/fixture-home go test ./... -count=1 -timeout=15m
+              chown -R nobody:nogroup /work /harness /tmp/fixture-home
+              runuser -u nobody -- env HOME=/tmp/fixture-home CI=true ROUTING_HARNESS_SOURCE=/harness go test ./... -count=1 -timeout=15m
             '
   run-recovery-mutations:
     runs-on: ubuntu-latest

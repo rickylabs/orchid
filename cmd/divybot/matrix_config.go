@@ -68,6 +68,11 @@ func readMatrixConfigFile(name string) (*Config, map[string]json.RawMessage, []m
 			return nil, nil, configProblem("unmetered_transports", "invalid-or-unknown-field")
 		}
 	}
+	if block, ok := raw["routing"]; ok {
+		if string(block) == "null" || strictJSON(block, &cfg.Routing) != nil {
+			return nil, nil, configProblem("routing", "invalid-or-unknown-field")
+		}
+	}
 	if block, ok := raw["owner_native_grant_port"]; ok {
 		var options ownerNativePortConfig
 		if string(block) == "null" || ownerNativeStrictJSON(block, &options) != nil {
@@ -119,6 +124,10 @@ func validateMatrixConfig(ctx context.Context, cfg *Config) []matrixConfigProble
 			}
 		}
 	}
+	if len(cfg.Routing.Subscriptions) > 0 && filepath.IsAbs(m.Source) && !routingSourceFiles(m.Source) {
+		bad("matrix.source", "routing-source-files-unavailable")
+	}
+	out = append(out, cfg.Routing.validate()...)
 	if !privateReceiptRoot(m.ReceiptRoot) {
 		bad("matrix.receipt_root", "existing-private-nonsymlink-directory-outside-git-required")
 	}
@@ -183,6 +192,9 @@ func validateMatrixConfig(ctx context.Context, cfg *Config) []matrixConfigProble
 		if g.NativeOverride != nil && (g.Override != nil || !validOwnerNativeOverride(g.NativeOverride)) {
 			bad(prefix+".ownerNativeOverride", "eric-and-complete-native-route-required")
 		}
+		if g.Routing != nil && (g.Tier != "" || g.Role != "" || g.Authorization != nil || g.Override != nil || !validRoutingGrant(g.Routing, g.NativeOverride)) {
+			bad(prefix+".routing", "complete-routing-grant-without-tier-or-role-required")
+		}
 		if g.Authorization != nil && ((g.Authorization.Authorizer != "owner" && g.Authorization.Authorizer != "milestone_coordinator") || !cleanText(g.Authorization.Rationale)) {
 			bad(prefix+".authorization", "named-authorizer-and-rationale-required")
 		}
@@ -209,10 +221,14 @@ type matrixConfigDeps struct {
 	read    func(context.Context, string, string, string) (string, error)
 	resolve func(context.Context, MatrixConfig, matrixRequest) (matrixRoute, error)
 	head    func(context.Context, string) (string, error) // default-branch head; nil = unreadable
+	// Repository routing reader and bridge; nil = the production ones.
+	document func(context.Context, string, string) (routingDocument, error)
+	route    func(context.Context, MatrixConfig, routingBridgeRequest) (routingBridgeResult, error)
 }
 
 func configDeps() matrixConfigDeps {
-	return matrixConfigDeps{matrixCommand, readRoutingFile, resolveMatrix, readTargetHead}
+	return matrixConfigDeps{command: matrixCommand, read: readRoutingFile, resolve: resolveMatrix, head: readTargetHead,
+		document: readRoutingDocument, route: resolveRouting}
 }
 
 func fetchMatrixIssue(ctx context.Context, cfg *Config, n int, d matrixConfigDeps) (Issue, []matrixConfigProblem) {
@@ -262,6 +278,9 @@ func validateMatrixIssue(ctx context.Context, cfg *Config, is Issue, repo string
 	req.ProfileText, err = d.read(ctx, matrixSourceRepository, cfg.Matrix.profileRevision(), profilePath(profile)) // guard:preflight-profile-source
 	if err != nil || req.ProfileText == "" {
 		return configProblem("matrix.profile_revision", "profile-unavailable")
+	}
+	if req.routing {
+		return validateRoutingIssue(ctx, cfg, *target, is, o, req, profile, d)
 	}
 	if req.Override != nil {
 		revision, ok := targetAdmissionRevision(ctx, cfg.Matrix, repo, d.head)
